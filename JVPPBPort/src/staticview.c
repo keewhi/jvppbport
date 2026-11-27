@@ -167,14 +167,32 @@ static int SlideTowards(int from, int to)
 }
 
 // `snap`: jump straight there (the first frame of a table after another screen).
+// With the window view (view.c) the spot is the middle of the window, and
+// the screen slides relative to the window (which moves with the camera).
 void PortPopupWindow(int cameraX, int cameraY, int snap, int *x, int *y)
 {
-    static int curX, curY;
+    static int curX, curY, wasFollow;
     int framed = gCurrentPinballGame->ballCatchState == TRAP_CENTER_HOLE
               || gCurrentPinballGame->captureState == MON_CAPTURE_SPECIAL_STATE_CAPTURE_CUTSCENE
               || (gMain.modeChangeFlags & MODE_CHANGE_BALL_SAVER);
     int targetX = framed ? cameraX : POPUP_SPOT_X;
     int targetY = framed ? cameraY : POPUP_SPOT_Y;
+
+    if (PortFollowActive())
+    {
+        int top = PortFollowTop();
+        targetY = framed ? cameraY - top : (PortFollowHeight() - PORT_SCREEN_HEIGHT) / 2;
+        snap |= !wasFollow;
+        wasFollow = TRUE;
+        curX = snap ? targetX : SlideTowards(curX, targetX);
+        curY = snap ? targetY : SlideTowards(curY, targetY);
+        *x = curX;
+        *y = top + curY;
+        return;
+    }
+    if (wasFollow)
+        snap = TRUE;
+    wasFollow = FALSE;
 
     curX = snap ? targetX : SlideTowards(curX, targetX);
     curY = snap ? targetY : SlideTowards(curY, targetY);
@@ -198,7 +216,7 @@ int PortPauseSprite(int index)
 void PortPauseSpot(int *x, int *y)
 {
     *x = POPUP_SPOT_X;
-    *y = POPUP_SPOT_Y;
+    *y = PortFollowActive() ? PortFollowTop() + (PortFollowHeight() - PORT_SCREEN_HEIGHT) / 2 : POPUP_SPOT_Y;
 }
 
 // The HUD (score row; mode timer) is drawn where it is on the GBA when the
@@ -210,6 +228,8 @@ void PortHudSpot(int *x, int *y)
 {
     *x = POPUP_SPOT_X;
     *y = gBoardConfig.fieldLayout.cameraScrollMaxY - 80;  // the camera's lowest top edge
+    if (PortFollowActive())  // the bottom of the window
+        *y = PortFollowTop() + PortFollowHeight() - PORT_SCREEN_HEIGHT;
 }
 
 // The timer's map cells hold the timer (and not, say, part of a panel).

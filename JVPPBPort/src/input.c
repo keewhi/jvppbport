@@ -147,9 +147,16 @@ static const char *const sActionLabels[NUM_ACTIONS] = {
 // (B on Xbox, Circle, A on Switch: buttons go by place, pad.c), tilt left
 // LB, tilt right RB, tilt up LB+RB together (both tilts happen too, as on
 // the GBA).
+// On handhelds (PortMaster) the lower shoulder buttons (L2/R2, read as triggers)
+// work the flippers too, as on most handhelds' pinball games.
 static const SDL_Scancode sPadPinball[NUM_PINBALL_INPUTS][2] = {
+#ifdef PORT_HANDHELD
+    {PAD(SDL_CONTROLLER_BUTTON_DPAD_LEFT), PAD(PORT_PAD_LT)},
+    {PAD(SDL_CONTROLLER_BUTTON_B), PAD(PORT_PAD_RT)},
+#else
     {PAD(SDL_CONTROLLER_BUTTON_DPAD_LEFT)},
     {PAD(SDL_CONTROLLER_BUTTON_B)},
+#endif
     {PAD(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)},
     {PAD(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)},
     {PAD(PORT_PAD_LB_RB)},

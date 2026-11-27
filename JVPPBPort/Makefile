@@ -90,6 +90,22 @@ APK_LIBS := $(BUILD)/apk/lib/arm64-v8a
 SDL_CFLAGS := -I$(SDL_SRC)/include -fPIC -fsigned-char -ffp-contract=off -Wno-unknown-warning-option
 SDL_LIBS   := -shared -L$(APK_LIBS) -lSDL2 -llog -landroid -Wl,-Bsymbolic -Wl,-z,max-page-size=16384
 GEN_SRC_DIR := $(LINUX_GEN)
+else ifeq ($(PORTMASTER),1)
+# Linux handhelds through PortMaster (TrimUI Brick, Anbernic, Retroid's Linux
+# and the like): 64-bit ARM. Cross-compiled with an aarch64 GCC and TrimUI's
+# SDK sysroot (an old glibc and SDL 2.26), set up in BRICK_SDK as
+# packaging/portmaster/README.md describes. The program needs only the
+# device's own SDL2 and glibc 2.17 or newer, and loads GL ES through SDL at
+# run time (3D view), so it carries no libraries of its own. -fsigned-char
+# and -ffp-contract=off as for Android: compute exactly like the PC builds.
+BRICK_SDK ?= $(HOME)/brick-sdk
+BUILD    := build-JVPPBPort-portmaster
+TARGET   := $(BUILD)/jvppbport
+BRICK_ROOT := $(BRICK_SDK)/compiler/aarch64-linux-gnu/aarch64-linux-gnu/sysroot
+CC       := $(BRICK_SDK)/compiler/aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc --sysroot=$(BRICK_ROOT)
+SDL_CFLAGS := -I$(BRICK_ROOT)/usr/include/SDL2 -D_REENTRANT -mcpu=cortex-a53 -fsigned-char -ffp-contract=off -DPORT_HANDHELD=1
+SDL_LIBS   := -L$(BRICK_ROOT)/usr/lib -lSDL2
+GEN_SRC_DIR := $(LINUX_GEN)
 else
 BUILD    := build-JVPPBPort
 TARGET   := $(BUILD)/jvppbport

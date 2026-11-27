@@ -838,4 +838,5 @@ void PortTestHooks(u32 frame)
     TestBoardState(frame);
     TestSounds(frame);
     TestBackgroundSave(frame);
+    PortMapDebugDump(frame);
 }

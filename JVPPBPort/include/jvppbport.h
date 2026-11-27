@@ -481,4 +481,21 @@ uint16_t PortMouseButtons(const struct PortMouse *mouse);
 int PortMouseDragSpot(int canvasX, int canvasY);
 int PortGameChoiceOpen(void);
 
+// ---- View modes (view.c): whole table, window following the ball, 3D ----
+enum { PORT_VIEW_TABLE, PORT_VIEW_FOLLOW, PORT_VIEW_3D };
+int PortViewMode(void);
+void PortSetViewMode(int mode);
+void PortViewNo3d(void);
+void PortFollowSetAspect(int outW, int outH);
+void PortFollowUpdate(int tableMode, int cameraY);
+int PortFollowActive(void);  // this frame's table is shown through the window
+int PortFollowTop(void);
+int PortFollowHeight(void);
+
+// ---- 3D view (view3d.c, view3d_maps.c) ----
+int PortTableModeFrame(void);
+void PortTableLayer(int layer, uint32_t *argb, uint8_t *priority);  // layer 0-2: BG1-BG3, 3: table sprites
+void PortMapDebugDump(uint32_t frame);
+int PortCollisionAt(int slot, int x, int y, uint16_t *angle);
+
 #endif // GUARD_JVPPBPORT_H

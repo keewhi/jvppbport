@@ -1219,6 +1219,8 @@ void PortRenderBegin(uint32_t *canvas)
     {
         LoadHardwareSprites();
     }
+    if (!sTableMode)
+        PortFollowUpdate(FALSE, 0);
     if (!gPortStaticView)
     {
         sWindowX = sWindowY = 0;
@@ -1262,6 +1264,7 @@ void PortRenderBegin(uint32_t *canvas)
     cameraY = IO16(REG_OFFSET_BG3VOFS) & 0x1FF;
     if (cameraX >= 256) cameraX -= 512;
     if (cameraY >= 256 + 128) cameraY -= 512;  // small negative scrolls (shake at the top)
+    PortFollowUpdate(TRUE, cameraY);
     PortPopupWindow(cameraX, cameraY, !wasTable, &sBoardX, &sBoardY);
     sPopupAtCamera = sBoardX == cameraX && sBoardY == cameraY;
     // Paused while the GBA screen is somewhere else (a scene at the camera,
@@ -1332,6 +1335,29 @@ void PortRenderBegin(uint32_t *canvas)
         }
     }
     KeepTable(&regs);
+}
+
+// The 3D view (view3d.c): this frame's board layers BG1-BG3 and the
+// table's sprites, each as its own whole-table picture (0xAARRGGBB, alpha 0
+// where the layer has nothing), with the GBA priority of each pixel. Only
+// valid on frames drawn in table mode (PortTableModeFrame).
+int PortTableModeFrame(void)
+{
+    return sTableMode;
+}
+
+void PortTableLayer(int layer, uint32_t *argb, u8 *priority)
+{
+    int x, y;
+
+    for (y = 0; y < PORT_TABLE_HEIGHT; y++)
+        for (x = 0; x < PORT_TABLE_WIDTH; x++)
+        {
+            const struct Pixel *p = layer < 3 ? &sBoard[layer][y][x] : &sTableSprites[y][x];
+            argb[y * PORT_TABLE_WIDTH + x] = p->opaque ? ToArgb(p->color) : 0;
+            if (priority)
+                priority[y * PORT_TABLE_WIDTH + x] = p->opaque ? p->priority : 0xFF;
+        }
 }
 
 // The last table frame (see PortLastTable).
@@ -1439,7 +1465,7 @@ static void DrawHud(void)
         if (sHudTimerFrom[line] >= 0)
         {
             // The timer, over the table.
-            int ty = HUD_TIMER_Y + sHudTimerRow[line];
+            int ty = (PortFollowActive() ? PortFollowTop() + HUD_TIMER_Y : HUD_TIMER_Y) + sHudTimerRow[line];
             for (x = 0; x < HUD_TIMER_W; x++)
             {
                 int sx = sHudTimerFrom[line] + x, tx = HUD_TIMER_X + x;

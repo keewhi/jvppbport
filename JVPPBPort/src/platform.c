@@ -438,6 +438,27 @@ static void InitWindow(void)
         return;
     }
 #endif
+    if (PortViewMode() != PORT_VIEW_TABLE)
+    {
+        // The window views (view.c): a 4:3 window (256 x 192 table rows).
+        height = 192;
+        windowWidth = width * 3, windowHeight = height * 3;
+    }
+#ifdef PORT_HANDHELD
+    // Handhelds: the whole screen, at its own resolution.
+    if (!hidden)
+    {
+        sWindow = SDL_CreateWindow(PORT_NAME, 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        sRenderer = sWindow ? SDL_CreateRenderer(sWindow, -1, SDL_RENDERER_ACCELERATED) : NULL;
+        if (!sWindow || !sRenderer)
+        {
+            fprintf(stderr, "JVPPBPort: could not open a window: %s\n", SDL_GetError());
+            exit(1);
+        }
+        SDL_ShowCursor(SDL_DISABLE);
+        return;
+    }
+#endif
     if (PortTate())
     {
         // Sideways from the start.
@@ -529,6 +550,11 @@ static void SaveScreenshot(void)
     int w = PortCanvasWidth(), h = PortCanvasHeight();
     SDL_Surface *surface;
 
+    if (PortFollowActive())
+    {
+        pixels = sFrame + PortFollowTop() * w;
+        h = PortFollowHeight();
+    }
     if (PortTouchEnabled())  // the whole touch screen
     {
         pixels = PortTouchCompose(sFrame, w, h, 0, 0);
@@ -792,6 +818,8 @@ void PortPresent(const uint32_t *canvas, int width, int height)
     sPicH = height;
     if (SDL_GetRendererOutputSize(sRenderer, &outW, &outH) != 0 || outW <= 0 || outH <= 0)
         outW = width, outH = height;
+    if (!PortTouchEnabled())
+        PortFollowSetAspect(outW, outH);
     PictureRect(outW, outH, width, height, &x, &y, &scale);
 #ifndef __ANDROID__
     // wallpaper.png behind the game, fullscreen or windowed (wallpaper.c):
@@ -932,7 +960,10 @@ void PortVBlankIntrWait(void)
     PortDrawTexts(sFrame);
     PortConfirmFrame();
     PortConfirmDraw(sFrame);
-    PortPresent(sFrame, PortCanvasWidth(), PortCanvasHeight());
+    if (PortFollowActive())  // the window onto the table (view.c)
+        PortPresent(sFrame + PortFollowTop() * PortCanvasWidth(), PortCanvasWidth(), PortFollowHeight());
+    else
+        PortPresent(sFrame, PortCanvasWidth(), PortCanvasHeight());
 
     sFrameCount++;
     PortTestHooks(sFrameCount);
