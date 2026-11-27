@@ -3724,10 +3724,13 @@ struct __attribute__((aligned(4))) PortTableShape
     int rampPixels, rampSeeds;
     float floorH[448][256];
     float rampH[448][256];
+    float bg2H[448][256];
     float capH[448][256];
     uint8_t playfield[448][256];
     uint8_t ramp[448][256];
 };
+
+
 const struct __attribute__((aligned(4))) PortTableShape *PortBuildTableShape(void);
 int PortCollisionAt(int slot, int x, int y, uint16_t *angle);
 # 25 "src/pokedex.c" 2

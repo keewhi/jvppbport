@@ -510,6 +510,7 @@ static struct Pixel sTableSprites[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
 // Board pixels the GBA screen's own parts (score row, banners, panels,
 // pause) were drawn on this frame: the 3D view draws those flat on top.
 static u8 sOverlay[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
+static struct BlendRegs sTableRegs;  // the blend registers the table was drawn with this frame
 // The HUD's pixels (see TakeHudPixels), by GBA screen line.
 static struct Pixel sHud[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
 static struct BlendRegs sHudRegs[PORT_SCREEN_HEIGHT];
@@ -1291,6 +1292,7 @@ void PortRenderBegin(uint32_t *canvas)
     sWindowY = PORT_TABLE_Y + sBoardY;
 
     ReadBlendRegs(&regs);
+    sTableRegs = regs;
     if (regs.dispcnt & DISPCNT_FORCED_BLANK)
     {
         for (i = 0; i < width * height; i++)
@@ -1398,14 +1400,15 @@ int PortTableSpriteRects(struct PortSpriteRect *out, int max)
 void PortTableLayerRgba(int layer, uint32_t *out)
 {
     static const u8 spriteAlpha[4] = {85, 85, 170, 255};
-    struct BlendRegs regs;
+    const struct BlendRegs regs = sTableRegs;
     int i;
     const struct Pixel *p = layer < 3 ? &sBoard[layer][0][0] : &sTableSprites[0][0];
 
     // Semi-transparent sprite pixels the blend makes (nearly) invisible are
     // left out: the game hides parts of sprites that way (the picture
-    // screen's roulette shows only its middle). Others count as solid.
-    ReadBlendRegs(&regs);
+    // screen's roulette shows only its middle). Others count as solid. The
+    // blend registers are the ones the table was drawn with (the game
+    // changes them partway down the screen).
     for (i = 0; i < PORT_TABLE_HEIGHT * PORT_TABLE_WIDTH; i++, p++)
     {
         u32 c = p->color, r, g, b;
@@ -1432,9 +1435,8 @@ const u8 *PortOverlayMask(void)
 // white/black): 0-16, negative darkens.
 int PortTableFade(void)
 {
-    struct BlendRegs regs;
+    struct BlendRegs regs = sTableRegs;
 
-    ReadBlendRegs(&regs);
     if (!(regs.bldcnt & (1 << 3)))  // BG3 isn't a first target
         return 0;
     return regs.effect == 2 ? regs.evy : regs.effect == 3 ? -regs.evy : 0;

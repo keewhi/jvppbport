@@ -59,6 +59,7 @@ typedef ptrdiff_t GLsizeiptr, GLintptr;
 #define GL_FLOAT 0x1406
 #define GL_RGBA 0x1908
 #define GL_NEAREST 0x2600
+#define GL_LINEAR 0x2601
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_WRAP_S 0x2802
@@ -124,6 +125,7 @@ typedef ptrdiff_t GLsizeiptr, GLintptr;
     X(void, glTexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
     X(void, glUniform1f, (GLint, GLfloat)) \
     X(void, glUniform1i, (GLint, GLint)) \
+    X(void, glUniform2f, (GLint, GLfloat, GLfloat)) \
     X(void, glUniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(void, glUniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat *)) \
     X(void, glUseProgram, (GLuint)) \
@@ -170,21 +172,32 @@ static const char *const sVertexSrc =
 
 // uClass < 0: draw where the layer has something; else only the sprites of
 // that priority group (their alpha, see PortTableLayerRgba).
+// The texture is read "sharp bilinear": each art pixel stays a solid square,
+// blended with its neighbour only over the last screen pixel at its edge
+// (uSharp: screen pixels per art pixel), so tilted surfaces don't shimmer
+// with uneven pixel sizes the way plain nearest-pixel reading does.
 static const char *const sFragmentSrc =
     "uniform sampler2D uTex;\n"
     "uniform float uClass;\n"
     "uniform vec4 uFade;\n"
+    "uniform vec2 uSize;\n"
+    "uniform float uSharp;\n"
     "varying vec2 vTex;\n"
     "varying float vShade;\n"
     "void main() {\n"
-    "    vec4 c = texture2D(uTex, vTex);\n"
+    "    vec2 texel = vTex * uSize;\n"
+    "    vec2 base = floor(texel);\n"
+    "    vec2 dist = fract(texel) - 0.5;\n"
+    "    float range = 0.5 - 0.5 / uSharp;\n"
+    "    vec2 f = (dist - clamp(dist, -range, range)) * uSharp + 0.5;\n"
+    "    vec4 c = texture2D(uTex, (base + f) / uSize);\n"
     "    if (uClass < 0.0) { if (c.a < 0.5) discard; }\n"
     "    else if (abs(c.a - uClass) > 0.15) discard;\n"
     "    gl_FragColor = vec4(mix(c.rgb * vShade, uFade.rgb, uFade.a), 1.0);\n"
     "}\n";
 
 static GLuint sProgram;
-static GLint sUMvp, sUTex, sUClass, sUFade;
+static GLint sUMvp, sUTex, sUClass, sUFade, sUSize, sUSharp;
 static int sIsEs;
 
 static GLuint Compile(GLenum type, const char *src)
@@ -193,7 +206,8 @@ static GLuint Compile(GLenum type, const char *src)
     GLuint shader = p_glCreateShader(type);
     GLint ok = 0;
 
-    parts[0] = sIsEs ? "#version 100\nprecision mediump float;\n" : "#version 110\n";
+    parts[0] = sIsEs ? "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
+                     : "#version 110\n";
     parts[1] = src;
     p_glShaderSource(shader, 2, parts, NULL);
     p_glCompileShader(shader);
@@ -208,6 +222,10 @@ static GLuint Compile(GLenum type, const char *src)
     return shader;
 }
 
+#define TILT_DEG 30.0f
+#define FOV_DEG 34.0f
+#define WIDTH_MARGIN 1.03f
+
 // ---- Surfaces ----
 
 // One vertex: position (x, up the table, height), texture position, shade.
@@ -216,9 +234,9 @@ struct Vertex
     float x, y, z, u, v, shade;
 };
 
-enum { DECK_FLOOR, DECK_RAMP, DECK_CAP, DECK_RIM, NUM_DECKS };
+enum { DECK_FLOOR, DECK_RAMP, DECK_BG2, DECK_CAP, DECK_RIM, NUM_DECKS };
 enum { TEX_BG1, TEX_BG2, TEX_BG3, TEX_SPRITES, NUM_TEX, TEX_OVERLAY = NUM_TEX };
-static const int sDeckTex[NUM_DECKS] = {TEX_BG3, TEX_BG2, TEX_BG1, TEX_BG3};
+static const int sDeckTex[NUM_DECKS] = {TEX_BG3, TEX_BG2, TEX_BG2, TEX_BG1, TEX_BG3};
 static const float sSpriteClass[4] = {85 / 255.0f, 85 / 255.0f, 170 / 255.0f, 1.0f};  // by GBA priority
 
 static GLuint sBuffers[NUM_DECKS];
@@ -256,98 +274,193 @@ static void Quad(const float c[4][3], const float t[4][2], float shade)
         Put(c[order[i]][0], c[order[i]][1], c[order[i]][2], t[order[i]][0], t[order[i]][1], shade);
 }
 
-// Light from up the table on the left: the faces' brightness (tops 1, so
-// the table's colors stay as they are seen from above).
-#define SHADE_FRONT 0.80f  // facing down the table, toward the player
-#define SHADE_BACK 0.60f
-#define SHADE_LEFT 0.90f   // facing left
-#define SHADE_RIGHT 0.68f
+// ---- Surfaces: one smooth sheet per layer ----
+//
+// Every layer is a sheet over the table's pixel grid: corner heights are the
+// average of the pixels around them (of the same sheet), and the texture is
+// laid straight down onto it (u, v = x, y), so every art pixel sits where it
+// is on the GBA and nothing is stretched up a wall. Walls are slopes a few
+// pixels wide (view3d_maps.c), on which the art's own drawn wall edges lie.
+//
+// Light: per corner, from the slope (the light comes from up the table on
+// the left, as the art's own shading does), darkened where walls rise
+// close by (contact shade) and where a wall stands between the corner and
+// the light (shadow). Flat open floor gets exactly 1: the table's colors.
 
-static float HeightAt(const float h[TH][TW], int x, int y, float outside)
+#define LIGHT_X -0.45f  // toward the light, in table pixels (y down the table) and height
+#define LIGHT_Y -0.60f
+#define LIGHT_Z 0.66f
+#define SHADOW_RISE 0.75f  // the light's rise per table pixel toward it
+#define SHADOW_STEPS 18
+#define SHADOW_DARK 0.68f
+#define CONTACT_DARK 0.38f
+
+static float sScene[TH + 1][TW + 1];      // corner heights of what shades: floor and raised ramps
+static float sSceneBlur[TH + 1][TW + 1];  // ... averaged around (contact shade)
+
+static float SceneAt(float x, float y)
 {
-    if (x < 0 || y < 0 || x >= TW || y >= TH)
-        return outside;
-    return h[y][x];
+    int ix = (int)(x + 0.5f), iy = (int)(y + 0.5f);
+
+    if (ix < 0 || iy < 0 || ix > TW || iy > TH)
+        return 0;
+    return sScene[iy][ix];
 }
 
-// A layer as columns: a flat top per pixel (runs of equal height merged)
-// and sides down to lower neighbours. Only the pixels in `member` (all if
-// NULL); where a neighbour isn't a member, the sides go `thickness` down
-// (ramps are bridges, not walls down to the floor), or to 0 if that is 0.
-static void BuildColumns(const float h[TH][TW], const u8 member[TH][TW], float thickness)
+static float Light(const float c[TH + 1][TW + 1], int x, int y)
 {
-    int x, y, x0;
+    static int ready;
+    static float lx, ly, lz, flat, sx, sy;
+    float gx, gy, nx, ny, nz, len, d, h = c[y][x], light, ao, shadow = 1;
+    int i;
+
+    if (!ready)
+    {
+        len = sqrtf(LIGHT_X * LIGHT_X + LIGHT_Y * LIGHT_Y + LIGHT_Z * LIGHT_Z);
+        lx = LIGHT_X / len, ly = LIGHT_Y / len, lz = LIGHT_Z / len;
+        flat = 0.45f + 0.55f * lz;
+        len = sqrtf(LIGHT_X * LIGHT_X + LIGHT_Y * LIGHT_Y);
+        sx = LIGHT_X / len, sy = LIGHT_Y / len;  // one table pixel toward the light
+        ready = 1;
+    }
+    gx = (c[y][x < TW ? x + 1 : x] - c[y][x > 0 ? x - 1 : x]) * 0.5f;
+    gy = (c[y < TH ? y + 1 : y][x] - c[y > 0 ? y - 1 : y][x]) * 0.5f;
+    nx = -gx, ny = -gy, nz = 1;
+    len = sqrtf(nx * nx + ny * ny + nz * nz);
+    d = (nx * lx + ny * ly + nz * lz) / len;
+    light = (0.45f + 0.55f * (d > 0 ? d : 0)) / flat;
+    d = (sSceneBlur[y][x] - h) / 3.0f;
+    ao = 1 - CONTACT_DARK * (d < 0 ? 0 : d > 1 ? 1 : d);
+    for (i = 2; i <= SHADOW_STEPS; i++)
+        if (SceneAt(x + i * sx, y + i * sy) > h + i * SHADOW_RISE + 0.3f)
+        {
+            shadow = SHADOW_DARK;
+            break;
+        }
+    light *= ao * shadow;
+    if (light < 0.3f)
+        light = 0.3f;
+    if (light > 1.35f)
+        light = 1.35f;
+    return roundf(light * 64) / 64;  // equal values let flat runs merge
+}
+
+static void BuildScene(const struct PortTableShape *s)
+{
+    static float px[TH][TW];
+    int x, y, dx, dy;
 
     for (y = 0; y < TH; y++)
-    {
+        for (x = 0; x < TW; x++)
+            px[y][x] = (s->ramp[y][x] & RAMP_ART) && s->rampH[y][x] > s->floorH[y][x] ? s->rampH[y][x] : s->floorH[y][x];
+    for (y = 0; y <= TH; y++)
+        for (x = 0; x <= TW; x++)
+        {
+            float sum = 0;
+            int n = 0;
+            for (dy = -1; dy <= 0; dy++)
+                for (dx = -1; dx <= 0; dx++)
+                    if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH)
+                        sum += px[y + dy][x + dx], n++;
+            sScene[y][x] = sum / n;
+        }
+    for (y = 0; y <= TH; y++)
+        for (x = 0; x <= TW; x++)
+        {
+            float sum = 0;
+            int n = 0;
+            for (dy = -4; dy <= 4; dy++)
+                for (dx = -4; dx <= 4; dx++)
+                    if (x + dx >= 0 && y + dy >= 0 && x + dx <= TW && y + dy <= TH)
+                        sum += sScene[y + dy][x + dx], n++;
+            sSceneBlur[y][x] = sum / n;
+        }
+}
+
+// One quad with its own corners, texture laid straight down.
+static void SheetQuad(int x0, int x1, int y, const float corner[TH + 1][TW + 1], const float light[TH + 1][TW + 1])
+{
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    const float cx[4] = {x0, x1, x1, x0}, cy[4] = {y + 1, y + 1, y, y};
+    const float cz[4] = {corner[y + 1][x0], corner[y + 1][x1], corner[y][x1], corner[y][x0]};
+    const float cl[4] = {light[y + 1][x0], light[y + 1][x1], light[y][x1], light[y][x0]};
+    int k;
+
+    for (k = 0; k < 6; k++)
+        Put(cx[order[k]], cy[order[k]], cz[order[k]], cx[order[k]], cy[order[k]], cl[order[k]]);
+}
+
+// A sheet over the pixels in `member` (all if NULL) at heights h. Where a
+// member pixel's neighbour isn't one, a skirt `skirt` deep hangs down (the
+// ramps' edges: they are bridges); 0: none.
+static void BuildSheet(const float h[TH][TW], const u8 member[TH][TW], float skirt)
+{
+    static float corner[TH + 1][TW + 1], light[TH + 1][TW + 1];
+    int x, y, x0, dx, dy;
+
+#define IN(px, py) ((px) >= 0 && (py) >= 0 && (px) < TW && (py) < TH && (!member || member[py][px]))
+    for (y = 0; y <= TH; y++)
+        for (x = 0; x <= TW; x++)
+        {
+            float sum = 0;
+            int n = 0;
+            for (dy = -1; dy <= 0; dy++)
+                for (dx = -1; dx <= 0; dx++)
+                    if (IN(x + dx, y + dy))
+                        sum += h[y + dy][x + dx], n++;
+            corner[y][x] = n ? sum / n : 0;
+        }
+    for (y = 0; y <= TH; y++)
+        for (x = 0; x <= TW; x++)
+            light[y][x] = Light(corner, x, y);
+    for (y = 0; y < TH; y++)
         for (x = 0; x < TW;)
         {
-            float top = h[y][x];
-            if (member && !member[y][x])
+            float c = corner[y][x], l = light[y][x];
+            if (!IN(x, y))
             {
                 x++;
                 continue;
             }
-            x0 = x;
-            while (x < TW && h[y][x] == top && (!member || member[y][x]))
-                x++;
-            {
-                const float c[4][3] = {{x0, y + 1, top}, {x, y + 1, top}, {x, y, top}, {x0, y, top}};
-                const float t[4][2] = {{x0, y + 1}, {x, y + 1}, {x, y}, {x0, y}};
-                Quad(c, t, 1.0f);
-            }
+            x0 = x++;
+            // merge along the row while all corners stay level and lit alike
+            if (corner[y + 1][x0] == c && light[y + 1][x0] == l)
+                while (x < TW && IN(x, y) && corner[y][x] == c && corner[y + 1][x] == c && light[y][x] == l
+                       && light[y + 1][x] == l && corner[y][x + 1] == c && corner[y + 1][x + 1] == c
+                       && light[y][x + 1] == l && light[y + 1][x + 1] == l)
+                    x++;
+            if (x - x0 > 1)
+                SheetQuad(x0, x, y, corner, light);
+            else
+                SheetQuad(x0, x0 + 1, y, corner, light);
         }
-    }
-    // Sides: between each pixel and its right and lower neighbours, facing
-    // the lower one.
-    for (y = 0; y < TH; y++)
-        for (x = 0; x < TW; x++)
-        {
-            int in = !member || member[y][x], d;
-            for (d = 0; d < 4; d++)
+    if (skirt > 0)
+    {
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
             {
-                static const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-                int nx = x + dx[d], ny = y + dy[d];
-                int nin = nx >= 0 && ny >= 0 && nx < TW && ny < TH && (!member || member[ny][nx]);
-                float top = h[y][x], low;
-                float tu = x + 0.5f, tv = y + 0.5f;
-                const float t[4][2] = {{tu, tv}, {tu, tv}, {tu, tv}, {tu, tv}};
-                float c[4][3];
-
-                if (!in)
-                    break;
-                low = nin ? HeightAt(h, nx, ny, 0) : (thickness > 0 ? top - thickness : 0);
-                if (low >= top - 0.01f)
+                // each edge: the neighbour beyond it, its two corners (left to right seen from outside)
+                static const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                static const int ed[4][4] = {{1, 1, 1, 0}, {0, 0, 0, 1}, {0, 1, 1, 1}, {1, 0, 0, 0}};
+                int d;
+                if (!IN(x, y))
                     continue;
-                switch (d)
+                for (d = 0; d < 4; d++)
                 {
-                case 0:  // right edge, facing right
-                    c[0][0] = c[1][0] = c[2][0] = c[3][0] = x + 1;
-                    c[0][1] = y + 1, c[1][1] = y, c[2][1] = y, c[3][1] = y + 1;
-                    c[0][2] = low, c[1][2] = low, c[2][2] = top, c[3][2] = top;
-                    Quad(c, t, SHADE_RIGHT);
-                    break;
-                case 1:  // left edge
-                    c[0][0] = c[1][0] = c[2][0] = c[3][0] = x;
-                    c[0][1] = y, c[1][1] = y + 1, c[2][1] = y + 1, c[3][1] = y;
-                    c[0][2] = low, c[1][2] = low, c[2][2] = top, c[3][2] = top;
-                    Quad(c, t, SHADE_LEFT);
-                    break;
-                case 2:  // lower edge (down the table), facing the player
-                    c[0][1] = c[1][1] = c[2][1] = c[3][1] = y + 1;
-                    c[0][0] = x, c[1][0] = x + 1, c[2][0] = x + 1, c[3][0] = x;
-                    c[0][2] = low, c[1][2] = low, c[2][2] = top, c[3][2] = top;
-                    Quad(c, t, SHADE_FRONT);
-                    break;
-                case 3:  // upper edge
-                    c[0][1] = c[1][1] = c[2][1] = c[3][1] = y;
-                    c[0][0] = x + 1, c[1][0] = x, c[2][0] = x, c[3][0] = x + 1;
-                    c[0][2] = low, c[1][2] = low, c[2][2] = top, c[3][2] = top;
-                    Quad(c, t, SHADE_BACK);
-                    break;
+                    int ax = x + ed[d][0], ay = y + ed[d][1], bx = x + ed[d][2], by = y + ed[d][3];
+                    float tu = x + 0.5f, tv = y + 0.5f, shade = 0.55f * light[ay][ax];
+                    if (IN(x + nb[d][0], y + nb[d][1]))
+                        continue;
+                    Put(ax, ay, corner[ay][ax] - skirt, tu, tv, shade);
+                    Put(bx, by, corner[by][bx] - skirt, tu, tv, shade);
+                    Put(bx, by, corner[by][bx], tu, tv, shade);
+                    Put(ax, ay, corner[ay][ax] - skirt, tu, tv, shade);
+                    Put(bx, by, corner[by][bx], tu, tv, shade);
+                    Put(ax, ay, corner[ay][ax], tu, tv, shade);
                 }
             }
-        }
+    }
+#undef IN
 }
 
 // Around the table: its rim carried on outwards (the edge pixels of the
@@ -355,25 +468,19 @@ static void BuildColumns(const float h[TH][TW], const u8 member[TH][TW], float t
 #define RIM_OUT 192.0f
 static void BuildRim(void)
 {
-    float h = sShape->floorH[0][0];
-    const float t[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
-    float c[4][3];
-    int i;
-    // left, right, top, bottom strips; texture taken from the nearest edge
+    // one color all round: the table's rim at the middle of its left edge
+    const float u = 1.5f, v = TH / 2 + 0.5f, h = sShape->floorH[TH / 2][1];
     static const float r[4][4] = {
         {-RIM_OUT, -RIM_OUT, 0, TH + RIM_OUT}, {TW, -RIM_OUT, TW + RIM_OUT, TH + RIM_OUT},
         {0, -RIM_OUT, TW, 0}, {0, TH, TW, TH + RIM_OUT},
     };
-    (void)t;
+    int i;
+
     for (i = 0; i < 4; i++)
     {
-        float x0 = r[i][0], y0 = r[i][1], x1 = r[i][2], y1 = r[i][3];
-        float u0 = x0 < 0 ? 0.5f : x0 >= TW ? TW - 0.5f : x0, u1 = x1 <= 0 ? 0.5f : x1 > TW ? TW - 0.5f : x1;
-        float v0 = y0 < 0 ? 0.5f : y0 >= TH ? TH - 0.5f : y0, v1 = y1 <= 0 ? 0.5f : y1 > TH ? TH - 0.5f : y1;
-        const float tt[4][2] = {{u0, v1}, {u1, v1}, {u1, v0}, {u0, v0}};
-        c[0][0] = x0, c[0][1] = y1, c[1][0] = x1, c[1][1] = y1, c[2][0] = x1, c[2][1] = y0, c[3][0] = x0, c[3][1] = y0;
-        c[0][2] = c[1][2] = c[2][2] = c[3][2] = h;
-        Quad(c, tt, 1.0f);
+        const float c[4][3] = {{r[i][0], r[i][3], h}, {r[i][2], r[i][3], h}, {r[i][2], r[i][1], h}, {r[i][0], r[i][1], h}};
+        const float t[4][2] = {{u, v}, {u, v}, {u, v}, {u, v}};
+        Quad(c, t, 1.0f);
     }
 }
 
@@ -388,32 +495,42 @@ static void Upload(int deck)
 
 static void BuildSurfaces(void)
 {
-    static u8 rampMember[TH][TW];
+    static u8 member[TH][TW];
+    static uint32_t layer[TH * TW];
     const struct PortTableShape *s = sShape = PortBuildTableShape();
     Uint64 t0 = SDL_GetPerformanceCounter();
     int x, y, d, total = 0;
 
-    for (y = 0; y < TH; y++)
-        for (x = 0; x < TW; x++)
-            rampMember[y][x] = s->ramp[y][x] != 0;
+    BuildScene(s);
     for (d = 0; d < NUM_DECKS; d++)
     {
         sVertCount = 0;
         switch (d)
         {
         case DECK_FLOOR:
-            BuildColumns(s->floorH, NULL, 0);
+            BuildSheet(s->floorH, NULL, 0);
             break;
-        case DECK_RAMP:
-            // the ramp itself as bridges 3 px thick, the rest of BG2 a sheet just on the floor
-            BuildColumns(s->rampH, rampMember, 3);
+        case DECK_RAMP:  // the raised ramp art, as bridges
             for (y = 0; y < TH; y++)
                 for (x = 0; x < TW; x++)
-                    rampMember[y][x] = !rampMember[y][x];
-            BuildColumns(s->rampH, rampMember, 0.25f);
+                    member[y][x] = (s->ramp[y][x] & RAMP_ART) != 0;
+            BuildSheet(s->rampH, member, 2.5f);
             break;
-        case DECK_CAP:
-            BuildColumns(s->capH, NULL, 0);
+        case DECK_BG2:  // other BG2 art (where it is drawn now, a pixel round), on the floor
+        case DECK_CAP:  // BG1, just on what is under it
+            PortTableLayerRgba(d == DECK_BG2 ? 1 : 0, layer);
+            for (y = 0; y < TH; y++)
+                for (x = 0; x < TW; x++)
+                {
+                    int dx, dy, any = 0;
+                    for (dy = -1; dy <= 1 && !any; dy++)
+                        for (dx = -1; dx <= 1 && !any; dx++)
+                            if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH
+                                && (layer[(y + dy) * TW + x + dx] >> 24))
+                                any = 1;
+                    member[y][x] = any && !(d == DECK_BG2 && (s->ramp[y][x] & RAMP_ART));
+                }
+            BuildSheet(d == DECK_BG2 ? s->bg2H : s->capH, member, 0);
             break;
         case DECK_RIM:
             BuildRim();
@@ -480,14 +597,16 @@ int PortView3dInit(void *renderer)
     sUTex = p_glGetUniformLocation(sProgram, "uTex");
     sUClass = p_glGetUniformLocation(sProgram, "uClass");
     sUFade = p_glGetUniformLocation(sProgram, "uFade");
+    sUSize = p_glGetUniformLocation(sProgram, "uSize");
+    sUSharp = p_glGetUniformLocation(sProgram, "uSharp");
     p_glGenTextures(NUM_TEX + 1, sTex);
     p_glGenBuffers(1, &sOverlayBuffer);
     p_glGenBuffers(1, &sSpriteBuffer);
     for (i = 0; i <= NUM_TEX; i++)
     {
         p_glBindTexture(GL_TEXTURE_2D, sTex[i]);
-        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TW, TH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -547,9 +666,6 @@ static void Multiply(float out[16], const float a[16], const float b[16])
 // The camera: tilted back from straight down by TILT, aimed at the middle of
 // the window the flat view would show, far enough away that the table's
 // full width fits across the picture there.
-#define TILT_DEG 30.0f
-#define FOV_DEG 34.0f
-#define WIDTH_MARGIN 1.03f
 
 static void CameraMatrix(float out[16], float aspect, float focusX, float focusY)
 {
@@ -589,9 +705,14 @@ static void CameraMatrix(float out[16], float aspect, float focusX, float focusY
     Multiply(out, proj, view);
 }
 
-// The table's sprites: each a flat picture lying on the surface of its
-// layer at its middle (the ball, priority 3 on the floor, rolls under a
-// ramp; priority 2 on a ramp, on it; Pokémon on a raised spot stand on it).
+// The table's sprites, at the height of the surface under their middle:
+//  - priority 2-3 (the ball, lights, the picture screen: things on the
+//    table) lie flat on it, between the layers the GBA draws them between:
+//    the ball (3) on the floor rolls under a ramp, on a ramp (2) over it;
+//  - priority 0-1 (Pokémon and other figures, drawn over everything) stand
+//    as cards turned to face the camera at their bottom edge, so they look
+//    exactly as the GBA drew them (the art is drawn for a view from the
+//    front, not from straight above), on a raised spot if they're on one.
 // Each is drawn only where the sprite texture has its own priority group.
 #define MAX_SPRITE_QUADS 128
 static void DrawSprites(void)
@@ -621,15 +742,25 @@ static void DrawSprites(void)
             h = floorH;
             if (sShape->ramp[cy][cx] && (r->priority <= 2) && sShape->rampH[cy][cx] > h)
                 h = sShape->rampH[cy][cx];
-            h += 0.75f;
             {
                 struct Vertex *v = &verts[total];
-                float px[6] = {x0, x1, x1, x0, x1, x0}, py[6] = {y1, y1, y0, y1, y0, y0};
+                // Priority 2-3 sprites are on the table's surface (the ball,
+                // lights, the picture screen): flat, between the layers the
+                // GBA draws them between. 0-1 (Pokémon, figures): cards.
+                int decal = r->priority >= 2;
+                float tall = y1 - y0, t = TILT_DEG * (float)M_PI / 180;
+                // priority 3: over the table's art (BG3), under BG2 (+0.2)
+                // and BG1 (+0.35); priority 2: over BG2 and a ramp, under BG1
+                h += r->priority == 3 ? 0.08f : r->priority == 2 ? 0.27f : 0.5f;
+                float px[6] = {x0, x1, x1, x0, x1, x0}, tv[6] = {y1, y1, y0, y1, y0, y0};
+                float up[6] = {0, 0, 1, 0, 1, 1};
                 int k;
                 for (k = 0; k < 6; k++)
                 {
-                    v[k].x = px[k], v[k].y = -py[k], v[k].z = h;
-                    v[k].u = px[k] / TW, v[k].v = py[k] / TH, v[k].shade = 1;
+                    v[k].x = px[k];
+                    v[k].y = -(y1 - up[k] * tall * (decal ? 1 : cosf(t)));
+                    v[k].z = decal ? h : h + up[k] * tall * sinf(t);
+                    v[k].u = px[k] / TW, v[k].v = tv[k] / TH, v[k].shade = 1;
                 }
                 total += 6;
             }
@@ -675,6 +806,7 @@ static void DrawOverlay(const uint32_t *overlay, int ow, int oh)
     p_glBindTexture(GL_TEXTURE_2D, sTex[TEX_OVERLAY]);
     p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     p_glUniformMatrix4fv(sUMvp, 1, GL_FALSE, ident);
+    p_glUniform2f(sUSize, ow, oh);
     p_glUniform1f(sUClass, -1);
     p_glUniform4f(sUFade, 0, 0, 0, 0);
     p_glBindBuffer(GL_ARRAY_BUFFER, sOverlayBuffer);
@@ -740,6 +872,8 @@ void PortView3dDraw(int outW, int outH, float px, float py, float pw, float ph, 
     p_glUseProgram(sProgram);
     p_glUniformMatrix4fv(sUMvp, 1, GL_FALSE, mvp);
     p_glUniform1i(sUTex, 0);
+    p_glUniform2f(sUSize, TW, TH);
+    p_glUniform1f(sUSharp, pw / TW > 1 ? pw / TW : 1);
     fadeLevel = PortTableFade();
     fade = (fadeLevel < 0 ? -fadeLevel : fadeLevel) / 16.0f;
     p_glUniform4f(sUFade, fadeLevel > 0 ? 1 : 0, fadeLevel > 0 ? 1 : 0, fadeLevel > 0 ? 1 : 0, fade);

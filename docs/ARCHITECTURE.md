@@ -89,16 +89,22 @@ same) but draws differently:
   the table, and platform.c shows only those rows.
 - `view3d_maps.c`: the 3D shape, from the collision maps (512x512 half-pixel
   pages; page p of board layer l is collision slot l + p, as the game reads
-  them). Walls are outlines there, so the playfield is a flood fill from
-  the ball; ramp lanes are the open pixels of layer 2 with a wall close on
-  both sides, flood-filled from layer 0's "up a layer" zones, their height
-  from the distance to their ends. JVPPBPORT_MAPDUMP=frame writes pictures
-  of all of it.
+  them). The maps trace the ball's middle, not the walls: walls are outlines
+  there, and the drawn walls start BALL_R (7 px, measured against the art)
+  further out. So the playfield is a flood fill from the ball, grown by
+  BALL_R; walls rise from there over a short bevel, so the art's drawn wall
+  edges lie on the slope. Ramp lanes are the open pixels of layer 2 with a
+  wall close on both sides, flood-filled from layer 0's "up a layer" zones,
+  their height from the distance to their ends; the raised part is the ramp
+  art (BG2) joined to a lane, so geometry and picture coincide.
+  JVPPBPORT_MAPDUMP=frame writes pictures of all of it.
 - `view3d.c`: ppu.c already draws BG1-BG3 and the table's sprites as
-  separate whole-table pictures; these become GL textures on per-pixel
-  columns (BG3 on the floor, BG2 on the ramps, BG1 just above), and each
-  table sprite a flat quad on the surface of its layer (GBA priority 3 the
-  floor, 2 a ramp). ppu.c marks the board pixels the GBA screen drew on
+  separate whole-table pictures; these become GL textures laid straight
+  down on smooth sheets (BG3 the floor, BG2 the ramps as bridges, BG1 just
+  above), lit per corner from the slope with contact shade and wall
+  shadows, read "sharp bilinear". Table sprites of priority 2-3 lie flat
+  between the layers the GBA draws them between; 0-1 (Pokémon) stand as
+  camera-facing cards. ppu.c marks the board pixels the GBA screen drew on
   (PortOverlayMask); those go flat on top. GL goes through SDL's renderer's
   context, functions loaded at run time; the whole 3D frame is GL, SDL only
   presents it.

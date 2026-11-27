@@ -377,6 +377,23 @@ static void FitToWindow(void)
 }
 #endif
 
+// SDL's renderer; with the 3D view's multisampling (smooth edges) if the
+// GPU allows, else without.
+static SDL_Renderer *CreateRenderer(Uint32 flags)
+{
+    SDL_Renderer *renderer = SDL_CreateRenderer(sWindow, -1, flags);
+    int samples = 0;
+
+    if (!renderer && SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &samples) == 0 && samples > 0)
+    {
+        fprintf(stderr, "JVPPBPort: no %dx multisampling here (%s); trying without\n", samples, SDL_GetError());
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+        renderer = SDL_CreateRenderer(sWindow, -1, flags);
+    }
+    return renderer;
+}
+
 static void InitWindow(void)
 {
     int width = PortCanvasWidth(), height = PortCanvasHeight();
@@ -418,6 +435,8 @@ static void InitWindow(void)
         // The 3D view (view3d.c) draws with SDL's GL renderer, which needs
         // a depth buffer. (Any other renderer: the flat window view.)
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
 #ifdef _WIN32
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
 #else
@@ -447,7 +466,7 @@ static void InitWindow(void)
         windowHeight = SDL_GetDisplayUsableBounds(0, &usable) == 0 ? usable.h * 9 / 10 : height * 2;
         windowWidth = windowHeight * width / height;
         sWindow = SDL_CreateWindow(PORT_NAME, x, y, windowWidth, windowHeight, hidden ? SDL_WINDOW_HIDDEN : 0);
-        sRenderer = SDL_CreateRenderer(sWindow, -1, 0);
+        sRenderer = CreateRenderer(0);
         SDL_RenderSetLogicalSize(sRenderer, width, height);
         EnsureTexture(width, height);
         return;
@@ -471,7 +490,7 @@ static void InitWindow(void)
         if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0)
             w = mode.w, h = mode.h;
         sWindow = SDL_CreateWindow(PORT_NAME, 0, 0, w, h, SDL_WINDOW_FULLSCREEN_DESKTOP);
-        sRenderer = sWindow ? SDL_CreateRenderer(sWindow, -1, SDL_RENDERER_ACCELERATED) : NULL;
+        sRenderer = sWindow ? CreateRenderer(SDL_RENDERER_ACCELERATED) : NULL;
         if (!sWindow || !sRenderer)
         {
             fprintf(stderr, "JVPPBPort: could not open a window: %s\n", SDL_GetError());

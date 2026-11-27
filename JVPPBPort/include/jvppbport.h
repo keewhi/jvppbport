@@ -512,11 +512,14 @@ struct PortTableShape
     int field;
     int rampPixels, rampSeeds;
     float floorH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];      // BG3 (the table's art)
-    float rampH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];       // BG2 (ramps)
+    float rampH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];       // ramps (lanes and their art)
+    float bg2H[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];        // BG2: the ramps, other BG2 art on the floor
     float capH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];        // BG1 (rails over the ramps)
     uint8_t playfield[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
-    uint8_t ramp[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];      // 1 ramp, 2 ramp art beside it
+    uint8_t ramp[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];      // RAMP_LANE | RAMP_ART
 };
+#define RAMP_LANE 1  // where the ball rolls on a ramp
+#define RAMP_ART 2   // ramp art drawn raised
 const struct PortTableShape *PortBuildTableShape(void);
 int PortCollisionAt(int slot, int x, int y, uint16_t *angle);
 

@@ -6,6 +6,7 @@
 // each collision slot into the data folder, then carries on.
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include "global.h"
 #include "main.h"
@@ -79,8 +80,10 @@ int PortCollisionAt(int layer, int x2, int y2, u16 *angle)
 #define WALL_H 4.0f
 #define RIM_H 6.0f
 #define RAMP_H 12.0f
-#define RAMP_RISE 36.0f  // table pixels from a ramp's ends to its full height
-#define RAMP_EDGE 6       // ramp art this close to the lane is part of the ramp
+#define RAMP_RISE 36.0f   // table pixels from a ramp's ends to its full height
+#define BALL_R 7.0f       // the collision maps trace the ball's middle: walls are this far out
+#define BEVEL 2.5f        // table pixels over which a wall rises to its full height
+#define RAMP_ART_D 4      // off the art, how far from a lane to look for it
 #define LANE_MAX_W 16     // table pixels: wider open areas aren't ramp lanes
 #define TRIGGER_UP 2     // RUBY_/SAPPHIRE_TRIGGER_CHANGE_LAYER_UP
 #define TRIGGER_DOWN 3
@@ -153,6 +156,66 @@ static void Distances(s16 dist[TH][TW], u8 ok[TH][TW], int head, int tail)
     }
 }
 
+// Exact Euclidean distance to the nearest pixel with in[y][x] set
+// (Felzenszwalb and Huttenlocher's two-pass method).
+static void DistanceTo(float out[TH][TW], const u8 in[TH][TW])
+{
+    static float f[TH > TW ? TH : TW], d[TH > TW ? TH : TW], z[(TH > TW ? TH : TW) + 1];
+    static int v[TH > TW ? TH : TW];
+    static float g[TH][TW];
+    const float inf = 1e9f;
+    int x, y, n, q, k;
+
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            g[y][x] = in[y][x] ? 0 : inf;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        int lines = pass ? TH : TW;
+        n = pass ? TW : TH;
+        for (int line = 0; line < lines; line++)
+        {
+            for (q = 0; q < n; q++)
+                f[q] = pass ? g[line][q] : g[q][line];
+            k = 0, v[0] = 0, z[0] = -inf, z[1] = inf;
+            for (q = 1; q < n; q++)
+            {
+                float sv;
+                for (;;)
+                {
+                    sv = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2.0f * q - 2.0f * v[k]);
+                    if (sv > z[k] || k == 0)
+                        break;
+                    k--;
+                }
+                if (sv <= z[k] && k == 0)
+                {
+                    v[0] = q, z[0] = -inf, z[1] = inf;
+                    continue;
+                }
+                k++, v[k] = q, z[k] = sv, z[k + 1] = inf;
+            }
+            k = 0;
+            for (q = 0; q < n; q++)
+            {
+                while (z[k + 1] < q)
+                    k++;
+                d[q] = (q - v[k]) * (q - v[k]) + f[v[k]];
+            }
+            for (q = 0; q < n; q++)
+            {
+                if (pass)
+                    g[line][q] = d[q];
+                else
+                    g[q][line] = d[q];
+            }
+        }
+    }
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            out[y][x] = sqrtf(g[y][x]);
+}
+
 static float Smooth(float t)
 {
     if (t <= 0)
@@ -209,12 +272,47 @@ const struct PortTableShape *PortBuildTableShape(void)
         for (x = 0; x < TW; x++)
             ramp2[y][x] = sMark[y][x] && !Wall0(x, y);
     Distances(sDist[1], ramp2, 0, tail);
-    for (y = 0; y < TH; y++)
-        for (x = 0; x < TW; x++)
+    // The ball's middle stays BALL_R from the walls, so the drawn floor
+    // reaches that much further; walls rise from there over BEVEL, so the
+    // art's drawn wall edges land on the slope.
+    {
+        static u8 centre[TH][TW];
+        static float out[TH][TW], h[TH][TW];
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                centre[y][x] = sDist[0][y][x] >= 0;
+        DistanceTo(out, centre);
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+            {
+                float top = sDist[1][y][x] >= 0 ? RIM_H : WALL_H;
+                s->playfield[y][x] = out[y][x] <= BALL_R;
+                h[y][x] = s->playfield[y][x] ? 0 : top * Smooth((out[y][x] - BALL_R) / BEVEL);
+            }
+        // soften the step where walls meet the rim, and the pixel steps along
+        // diagonal walls (two passes); the floor stays at 0
+        for (int pass = 0; pass < 2; pass++)
         {
-            s->playfield[y][x] = sDist[0][y][x] >= 0;
-            s->floorH[y][x] = s->playfield[y][x] ? 0 : sDist[1][y][x] >= 0 ? RIM_H : WALL_H;
+        if (pass)
+            memcpy(h, s->floorH, sizeof(h));
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+            {
+                float sum = 0;
+                int n = 0, dx, dy;
+                if (s->playfield[y][x])
+                {
+                    s->floorH[y][x] = 0;
+                    continue;
+                }
+                for (dy = -1; dy <= 1; dy++)
+                    for (dx = -1; dx <= 1; dx++)
+                        if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH)
+                            sum += h[y + dy][x + dx], n++;
+                s->floorH[y][x] = sum / n;
+            }
         }
+    }
 
     // Ramps.
     memset(ramp2, 0, sizeof(ramp2));
@@ -279,37 +377,38 @@ const struct PortTableShape *PortBuildTableShape(void)
                     if (h < s->floorH[y][x] + 1)
                         h = s->floorH[y][x] + 1;
                     s->rampH[y][x] = h;
-                    s->ramp[y][x] = 1;
+                    s->ramp[y][x] = RAMP_LANE;
                     s->rampPixels++;
                 }
     }
-    // Ramp art outside the ramp's collision area (its edges and rails, up to
-    // RAMP_EDGE away): the height of the nearest ramp pixel. Other BG2
-    // pixels (the picture screen's frames and such) lie just on the floor.
+    // What is drawn raised: the ramp art (BG2) joined to a lane, each pixel at
+    // the height of the nearest lane pixel through the art. (The GBA draws
+    // raised ramps a little off their lanes, a perspective trick, so the art
+    // itself decides where the 3D ramp is: it then lies exactly under the
+    // picture, all of a piece.) Lane pixels without art keep their height
+    // for the ball (the gap at the top).
     memset(sDist[0], 0xFF, sizeof(sDist[0]));
     tail = 0;
     for (y = 0; y < TH; y++)
         for (x = 0; x < TW; x++)
-        {
-            open[y][x] = (bg2[y * TW + x] >> 24) != 0 || s->ramp[y][x];
             if (s->ramp[y][x])
                 sDist[0][y][x] = 0, sQueue[tail++] = y * TW + x;
-        }
     head = 0;
     {
-        static const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+        static const int dx[8] = {1, -1, 0, 0, 1, 1, -1, -1}, dy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
         while (head < tail)
         {
             int p = sQueue[head++], px = p % TW, py = p / TW, i;
-            for (i = 0; i < 4; i++)
+            for (i = 0; i < 8; i++)
             {
                 int nx = px + dx[i], ny = py + dy[i];
-                if (nx < 0 || ny < 0 || nx >= TW || ny >= TH || !open[ny][nx] || sDist[0][ny][nx] >= 0
-                    || sDist[0][py][px] >= RAMP_EDGE)
+                if (nx < 0 || ny < 0 || nx >= TW || ny >= TH || sDist[0][ny][nx] >= 0)
+                    continue;
+                // through the art; off it only a few pixels from a lane (to reach art beside it)
+                if (!(bg2[ny * TW + nx] >> 24) && (!s->ramp[py][px] || sDist[0][py][px] >= RAMP_ART_D))
                     continue;
                 sDist[0][ny][nx] = sDist[0][py][px] + 1;
                 s->rampH[ny][nx] = s->rampH[py][px];
-                s->ramp[ny][nx] = 2;  // edge of a ramp
                 sQueue[tail++] = ny * TW + nx;
             }
         }
@@ -317,10 +416,44 @@ const struct PortTableShape *PortBuildTableShape(void)
     for (y = 0; y < TH; y++)
         for (x = 0; x < TW; x++)
         {
+            int art = (bg2[y * TW + x] >> 24) != 0 && sDist[0][y][x] >= 0;
+            s->ramp[y][x] = (s->ramp[y][x] ? RAMP_LANE : 0) | (art ? RAMP_ART : 0);
             if (!s->ramp[y][x])
-                s->rampH[y][x] = s->floorH[y][x] + 0.25f;
+                s->rampH[y][x] = 0;
+            else if (s->rampH[y][x] < s->floorH[y][x] + 1)
+                s->rampH[y][x] = s->floorH[y][x] + 1;
+        }
+    // smooth the heights along the ramps (the nearest-pixel spread is stepped)
+    {
+        static float h[TH][TW];
+        int pass;
+        for (pass = 0; pass < 2; pass++)
+        {
+            memcpy(h, s->rampH, sizeof(h));
+            for (y = 0; y < TH; y++)
+                for (x = 0; x < TW; x++)
+                {
+                    float sum = 0;
+                    int n = 0, dx, dy;
+                    if (!s->ramp[y][x])
+                        continue;
+                    for (dy = -2; dy <= 2; dy++)
+                        for (dx = -2; dx <= 2; dx++)
+                            if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH && s->ramp[y + dy][x + dx])
+                                sum += h[y + dy][x + dx], n++;
+                    s->rampH[y][x] = sum / n;
+                }
+        }
+    }
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+        {
+            if (!(s->ramp[y][x] & RAMP_ART))
+                s->bg2H[y][x] = s->floorH[y][x] + 0.2f;  // other BG2 art lies on the floor
+            else
+                s->bg2H[y][x] = s->rampH[y][x];
             // BG1: just on top of the floor or the ramp under it.
-            s->capH[y][x] = (s->ramp[y][x] && s->rampH[y][x] > s->floorH[y][x] ? s->rampH[y][x] : s->floorH[y][x]) + 0.5f;
+            s->capH[y][x] = ((s->ramp[y][x] & RAMP_ART) ? s->rampH[y][x] : s->floorH[y][x]) + 0.35f;
         }
 
     fprintf(stderr, "JVPPBPort: 3D shape for field %d: %d ramp pixels from %d entry pixels\n", s->field, s->rampPixels,
@@ -400,7 +533,7 @@ void PortMapDebugDump(u32 frame)
             img[i] = HeightColor(sh->floorH[i / TW][i % TW], sh->playfield[i / TW][i % TW]);
         WritePpm("map_floor.ppm", img, TW, TH);
         for (i = 0; i < TH * TW; i++)
-            img[i] = sh->ramp[i / TW][i % TW] ? HeightColor(sh->rampH[i / TW][i % TW], 0) | (sh->ramp[i / TW][i % TW] == 2 ? 0x00800000 : 0) : 0;
+            img[i] = sh->ramp[i / TW][i % TW] ? HeightColor(sh->rampH[i / TW][i % TW], 0) | ((sh->ramp[i / TW][i % TW] & RAMP_ART) ? 0 : 0x00800000) : 0;
         WritePpm("map_ramp.ppm", img, TW, TH);
         // Ramp finding: art grey, layer-2 walls white, layer-0 up zones
         // green, layer-2 down zones red, ramp blue.
@@ -417,7 +550,7 @@ void PortMapDebugDump(u32 frame)
                         c = 0xFFFF0000;
                     if (TriggerAt(0, x, y) == TRIGGER_UP)
                         c = 0xFF00FF00;
-                    if (sh->ramp[y][x] == 1)
+                    if (sh->ramp[y][x] & RAMP_LANE)
                         c = (c & 0xFF7F7F7F) | 0xFF0000C0;
                     img[y * TW + x] = c;
                 }
