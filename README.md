@@ -38,27 +38,31 @@ or The Pokémon Company.
 * The e-Reader exclusive Pokémon can be unlocked (see
   [Super-rare Pokémon](#super-rare-pokémon-and-the-e-reader-exclusives)).
 
-## This branch: handhelds, follow camera and 3D table
+## This branch: handhelds, follow camera, lit and neon styles
 
-This fork adds three things, all drawing only (the game plays exactly as
-before: its state was compared frame by frame with the original port's):
+This fork adds, all drawing only (the game plays exactly as before: its
+state was compared frame by frame with the original port's):
 
 * **Linux handhelds through PortMaster** (TrimUI Brick and others):
   `make portmaster`, see [packaging/portmaster/BUILDING.md](packaging/portmaster/BUILDING.md)
   and the player's [README](packaging/portmaster/jvppbport/README.md).
 * **VIEW = FOLLOW**: a window onto the table that follows the ball, the
   table's full width and as tall as the screen's shape allows (256 x 192 on
-  a 4:3 screen: 1024 x 768 is exactly 4x), placed from the game's own camera.
-* **VIEW = 3D**: the same window as a lit diorama of the GBA's own layers:
-  the table's art as a floor, the ramps raised over it with real parallax,
-  Pokémon standing as cards on soft shadows, walls lit from a height map
-  worked out from the game's collision data, all drawn in the GBA's own
-  layer order (so nothing clips). The ball rolls under a ramp or over it
-  just as on the GBA. Needs GL ES 2 (or GL 2); otherwise FOLLOW is used.
+  a 4:3 screen: the Brick's 1024 x 768 is exactly 4x, pixel-perfect), placed
+  from the game's own camera.
+* **STYLE = LIT**: the table lit from the top left as its art's painted
+  shading is (walls catch the light, soft shade at their feet, the ramps'
+  shadow on the floor) and a soft shadow under the ball. The light comes
+  from a height map worked out from the game's own collision data.
+* **STYLE = NEON**: the table dark and cool, the edges of walls and ramps
+  glowing like neon tubes in their own colors, lit arrows and signs shining
+  with a soft bloom, and the ball carrying a light across the table.
+* **VIEW = 3D** (experimental): the table as a tilted diorama.
 
-Set in `jvppbport.ini` (`[Display] View=Table|Follow|3D`), or on handhelds
-in Options -> SCREEN -> VIEW. Handhelds start in 3D; PC and Android keep
-the whole table. Bonus stages are drawn as before.
+Set in `jvppbport.ini` (`[Display] View=Table|Follow|3D`,
+`Style=Classic|Lit|Neon`), or on handhelds in Options -> SCREEN. Handhelds
+start in FOLLOW with LIT; PC and Android keep the whole table, as drawn.
+Bonus stages are drawn as before.
 
 ## Getting started (Windows)
 

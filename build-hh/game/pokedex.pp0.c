@@ -3704,6 +3704,16 @@ int PortFollowTop(void);
 int PortFollowHeight(void);
 
 
+enum { PORT_STYLE_CLASSIC, PORT_STYLE_LIT, PORT_STYLE_NEON };
+int PortStyle(void);
+void PortSetStyle(int style);
+void PortStyleTrack(const uint32_t *table);
+void PortStyleApply(uint32_t *pixels, int w, int h, int top);
+const uint32_t *PortStyleGlow(int *w, int *h);
+void PortStyleNoGlow(void);
+void PortTableSpriteMaskRows(int top, int h, uint8_t *out);
+
+
 int PortTableModeFrame(void);
 void PortTableLayer(int layer, uint32_t *argb, uint8_t *priority);
 void PortTableLayerRgba(int layer, uint32_t *out);

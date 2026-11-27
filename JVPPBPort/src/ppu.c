@@ -1394,6 +1394,16 @@ int PortTableSpriteRects(struct PortSpriteRect *out, int max)
     return n;
 }
 
+// Where the table's sprites are, board rows top..top+h-1 (style.c).
+void PortTableSpriteMaskRows(int top, int h, u8 *out)
+{
+    int x, y;
+
+    for (y = 0; y < h; y++)
+        for (x = 0; x < PORT_TABLE_WIDTH; x++)
+            out[y * PORT_TABLE_WIDTH + x] = top + y >= 0 && top + y < PORT_TABLE_HEIGHT && sTableSprites[top + y][x].opaque;
+}
+
 // The same for GL textures: bytes R, G, B, A in memory. Sprites (layer 3)
 // get alpha 85, 170 or 255 for priority 0-1, 2 or 3 (view3d.c draws each
 // group on its own surface); the backgrounds 255 where they have something.

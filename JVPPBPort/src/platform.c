@@ -841,6 +841,32 @@ static int Present3d(const uint32_t *canvas, int width, int height)
     return TRUE;
 }
 
+// The picture style's glow (style.c), added over the picture just drawn
+// (width x height), smoothly scaled: the glow is soft, the pixels stay sharp.
+static void DrawGlow(int width, int height)
+{
+    static SDL_Texture *glow;
+    static int glowW, glowH;
+    const uint32_t *pixels;
+    int w, h;
+
+    if (!(pixels = PortStyleGlow(&w, &h)) || w != width || h != height || PortTate())
+        return;
+    if (!glow || glowW != w || glowH != h)
+    {
+        if (glow)
+            SDL_DestroyTexture(glow);
+        glow = SDL_CreateTexture(sRenderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+        if (!glow)
+            return;
+        SDL_SetTextureBlendMode(glow, SDL_BLENDMODE_ADD);
+        SDL_SetTextureScaleMode(glow, SDL_ScaleModeLinear);
+        glowW = w, glowH = h;
+    }
+    SDL_UpdateTexture(glow, NULL, pixels, w * 4);
+    SDL_RenderCopy(sRenderer, glow, NULL, NULL);
+}
+
 // Shows a finished canvas (width x height) in the window.
 void PortPresent(const uint32_t *canvas, int width, int height)
 {
@@ -920,8 +946,10 @@ void PortPresent(const uint32_t *canvas, int width, int height)
 #endif
         ApplyView(width, height, x, y, scale);
         SDL_RenderCopy(sRenderer, sTexture, NULL, NULL);
+        DrawGlow(width, height);
     }
-    if ((PortLcdFilter() != PORT_LCD_OFF || PortTate() || WallpaperShown()) && FrameListed(sShots, sFrameCount + 1))
+    if ((PortLcdFilter() != PORT_LCD_OFF || PortTate() || WallpaperShown() || PortStyle() != PORT_STYLE_CLASSIC)
+        && FrameListed(sShots, sFrameCount + 1))
     {
         // Test shots: the window as shown, filter and turning included.
         char name[32], path[1100];
@@ -1042,10 +1070,28 @@ void PortVBlankIntrWait(void)
     PortDrawTexts(sFrame);
     PortConfirmFrame();
     PortConfirmDraw(sFrame);
-    if (PortFollowActive())  // the window onto the table (view.c)
-        PortPresent(sFrame + PortFollowTop() * PortCanvasWidth(), PortCanvasWidth(), PortFollowHeight());
-    else
-        PortPresent(sFrame, PortCanvasWidth(), PortCanvasHeight());
+    {
+        // The window onto the table (view.c), or the whole canvas; a
+        // Ruby/Sapphire table in the flat views gets the picture style
+        // (style.c) on a copy (the canvas stays the GBA's, for snapshots).
+        static uint32_t styled[PORT_TABLE_HEIGHT * PORT_TABLE_WIDTH];
+        const uint32_t *pixels = sFrame;
+        int w = PortCanvasWidth(), h = PortCanvasHeight(), top = 0;
+
+        if (PortFollowActive())
+            pixels = sFrame + PortFollowTop() * w, h = PortFollowHeight(), top = PortFollowTop();
+        PortStyleNoGlow();
+        if (PortTableModeFrame() && PortCanvasWidth() == PORT_TABLE_WIDTH)
+            PortStyleTrack(sFrame);
+        if (PortTableModeFrame() && PortStyle() != PORT_STYLE_CLASSIC && w == PORT_TABLE_WIDTH
+            && h <= PORT_TABLE_HEIGHT && PortViewMode() != PORT_VIEW_3D)
+        {
+            memcpy(styled, pixels, w * h * 4);
+            PortStyleApply(styled, w, h, top);
+            pixels = styled;
+        }
+        PortPresent(pixels, w, h);
+    }
 
     sFrameCount++;
     PortTestHooks(sFrameCount);

@@ -1,7 +1,7 @@
 # JVPPBPort for PortMaster
 
 Pokémon Pinball: Ruby & Sapphire as a native port, with a camera that
-follows the ball and an optional 3D table. Built on the pret decompilation
+follows the ball, pixel-perfect on the Brick, and lit and neon styles. Built on the pret decompilation
 via jonnisvibes/jvppbport. **No game data is included**: you need your own
 copy of the US game.
 
@@ -26,19 +26,23 @@ copy of the US game.
 
 All keys can be changed in Options → PINBALL KEYS (PAD tab).
 
-## Views
+## Views and styles
 
-`conf/jvppbport.ini`, section `[Display]`:
+Options -> SCREEN (or `conf/jvppbport.ini`, section `[Display]`):
+
+* **VIEW**: FOLLOW (default: a window that follows the ball, the table's
+  full width, pixel-perfect at 4x on the Brick's 1024 x 768), TABLE (the
+  whole table at once) or 3D (experimental, needs GL ES 2).
+* **STYLE**: LIT (default: the table lit from the top left, soft shade at
+  the walls, ramp and ball shadows), NEON (dark, with glowing neon edges,
+  shining lights and a ball that lights up the table) or CLASSIC (exactly
+  as the GBA drew it).
 
 ```ini
 [Display]
-View=3D       ; 3D (default here), Follow (flat, follows the ball) or Table (the whole table)
+View=Follow
+Style=Lit
 ```
-
-The window shows the table's full width and as much height as your screen's
-shape allows (256 x 192 table pixels on a 4:3 screen such as the TrimUI
-Brick's 1024 x 768: exactly 4x). The 3D view needs GL ES 2; without it the
-flat Follow view is used.
 
 ## Files
 

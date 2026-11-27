@@ -6,7 +6,7 @@
 //    the screen's shape allows (256 x 192 on a 4:3 screen: 1024 x 768 is
 //    exactly 4x), following the ball like the GBA's camera. More of the
 //    table than the GBA showed (240 x 160), never less.
-//  - 3D: the same window, drawn as a tilted 3D table (view3d.c).
+//  - 3D: the same window, drawn as a tilted 3D table (view3d.c; experimental).
 //
 // Only drawing changes. The window is placed from the game's own camera
 // (the GBA's 160 rows widened to the window's height, centered on the same
@@ -50,7 +50,7 @@ int PortViewMode(void)
         if (sMode < 0)
         {
 #ifdef PORT_HANDHELD
-            sMode = PORT_VIEW_3D;
+            sMode = PORT_VIEW_FOLLOW;
 #else
             sMode = PORT_VIEW_TABLE;
 #endif

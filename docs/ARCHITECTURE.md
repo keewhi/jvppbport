@@ -113,6 +113,19 @@ same) but draws differently:
   pixels the GBA screen drew on (PortOverlayMask); those go flat on top. GL
   goes through SDL's renderer's context, functions loaded at run time.
 
+## Picture styles (this branch)
+
+`style.c`: LIT and NEON, done on the window's own pixels before they're
+shown (the canvas stays the GBA's), so the picture stays pixel-exact; only
+the glow is a separate picture, added on top with smooth scaling
+(platform.c). A light map from the same height map as the 3D view (slopes
+lit from the top left, contact shade, ramp shadows) and the ball's shadow
+for LIT; NEON dims and cools the table, lights tubes along the edges of
+walls and ramps, and keeps lit lights shining. A light is told by change:
+each table pixel's darkest brightness so far is kept (sprites and the GBA
+screen's parts aside), and a pixel brighter than that is lit by that much.
+The HUD, banners and menus are untouched.
+
 ## Menus and layouts
 
 `layouts.c` re-lays out the short screens (title, Field Select, Pokédex,

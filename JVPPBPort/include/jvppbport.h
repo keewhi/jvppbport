@@ -492,6 +492,16 @@ int PortFollowActive(void);  // this frame's table is shown through the window
 int PortFollowTop(void);
 int PortFollowHeight(void);
 
+// ---- Picture styles (style.c) ----
+enum { PORT_STYLE_CLASSIC, PORT_STYLE_LIT, PORT_STYLE_NEON };
+int PortStyle(void);
+void PortSetStyle(int style);
+void PortStyleTrack(const uint32_t *table);
+void PortStyleApply(uint32_t *pixels, int w, int h, int top);
+const uint32_t *PortStyleGlow(int *w, int *h);
+void PortStyleNoGlow(void);
+void PortTableSpriteMaskRows(int top, int h, uint8_t *out);
+
 // ---- 3D view (view3d.c, view3d_maps.c) ----
 int PortTableModeFrame(void);
 void PortTableLayer(int layer, uint32_t *argb, uint8_t *priority);  // layer 0-2: BG1-BG3, 3: table sprites
