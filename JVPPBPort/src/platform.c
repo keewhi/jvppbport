@@ -463,7 +463,14 @@ static void InitWindow(void)
     // Handhelds: the whole screen, at its own resolution.
     if (!hidden)
     {
-        sWindow = SDL_CreateWindow(PORT_NAME, 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        SDL_DisplayMode mode;
+        int w = 1024, h = 768;
+
+        // The screen's own size (some video drivers give a GL window of
+        // 0 x 0 otherwise).
+        if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0)
+            w = mode.w, h = mode.h;
+        sWindow = SDL_CreateWindow(PORT_NAME, 0, 0, w, h, SDL_WINDOW_FULLSCREEN_DESKTOP);
         sRenderer = sWindow ? SDL_CreateRenderer(sWindow, -1, SDL_RENDERER_ACCELERATED) : NULL;
         if (!sWindow || !sRenderer)
         {
