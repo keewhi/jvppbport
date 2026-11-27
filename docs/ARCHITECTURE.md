@@ -98,16 +98,20 @@ same) but draws differently:
   their height from the distance to their ends; the raised part is the ramp
   art (BG2) joined to a lane, so geometry and picture coincide.
   JVPPBPORT_MAPDUMP=frame writes pictures of all of it.
-- `view3d.c`: ppu.c already draws BG1-BG3 and the table's sprites as
-  separate whole-table pictures; these become GL textures laid straight
-  down on smooth sheets (BG3 the floor, BG2 the ramps as bridges, BG1 just
-  above), lit per corner from the slope with contact shade and wall
-  shadows, read "sharp bilinear". Table sprites of priority 2-3 lie flat
-  between the layers the GBA draws them between; 0-1 (Pokémon) stand as
-  camera-facing cards. ppu.c marks the board pixels the GBA screen drew on
-  (PortOverlayMask); those go flat on top. GL goes through SDL's renderer's
-  context, functions loaded at run time; the whole 3D frame is GL, SDL only
-  presents it.
+- `view3d.c`: a lit diorama of the GBA's own layers. The GBA stacks layers
+  by priority and its art is drawn as if seen from an angle (wall faces,
+  shading and shadows painted in), so the 3D view keeps that layering
+  instead of building the table up: BG3 a flat floor, BG2 a sheet raised
+  where the ramps are (sloping to the floor at their ends), BG1 on it, with
+  each priority's sprites right after the layers they're drawn over, and no
+  depth buffer at all (nothing can clip or flicker). The tilted camera gives
+  the layers parallax. Walls are lit, not built: the height map gives the
+  floor a light map (slopes lit from the top left as the art's painted
+  shading is, contact shade, the ramps' shadow). Priority 2-3 sprites lie on
+  their surface; 0-1 (Pokémon) stand as camera-facing cards on a soft
+  shadow, last. Textures are read "sharp bilinear". ppu.c marks the board
+  pixels the GBA screen drew on (PortOverlayMask); those go flat on top. GL
+  goes through SDL's renderer's context, functions loaded at run time.
 
 ## Menus and layouts
 

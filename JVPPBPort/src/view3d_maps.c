@@ -62,6 +62,8 @@ int PortCollisionAt(int layer, int x2, int y2, u16 *angle)
 // Heights are in table pixels. The collision maps hold walls as outlines
 // (half-pixel lines) with nothing filled in, so the solid parts are found
 // by what the ball can reach:
+// floorH is the table's relief, which the 3D view lights (it draws the floor
+// flat); rampH and the sheets' heights are over that flat floor.
 //  - Floor (drawn with BG3, the table's art): the open area the ball can roll
 //    on (layer 0, flood-filled from the ball's spawn spot and the ball) is
 //    at 0. Wall lines and the islands they enclose
@@ -79,7 +81,7 @@ int PortCollisionAt(int layer, int x2, int y2, u16 *angle)
 
 #define WALL_H 4.0f
 #define RIM_H 6.0f
-#define RAMP_H 12.0f
+#define RAMP_H 8.0f       // the ramps' height over the (flat) floor in the 3D view
 #define RAMP_RISE 36.0f   // table pixels from a ramp's ends to its full height
 #define BALL_R 7.0f       // the collision maps trace the ball's middle: walls are this far out
 #define BEVEL 2.5f        // table pixels over which a wall rises to its full height
@@ -373,9 +375,6 @@ const struct PortTableShape *PortBuildTableShape(void)
                     float up = Smooth(sDist[0][y][x] / RAMP_RISE);
                     float down = sDist[1][y][x] >= 0 ? Smooth(sDist[1][y][x] / RAMP_RISE) : 1;
                     float h = RAMP_H * up * down;
-                    // never below the floor it starts from or crosses
-                    if (h < s->floorH[y][x] + 1)
-                        h = s->floorH[y][x] + 1;
                     s->rampH[y][x] = h;
                     s->ramp[y][x] = RAMP_LANE;
                     s->rampPixels++;
@@ -420,8 +419,6 @@ const struct PortTableShape *PortBuildTableShape(void)
             s->ramp[y][x] = (s->ramp[y][x] ? RAMP_LANE : 0) | (art ? RAMP_ART : 0);
             if (!s->ramp[y][x])
                 s->rampH[y][x] = 0;
-            else if (s->rampH[y][x] < s->floorH[y][x] + 1)
-                s->rampH[y][x] = s->floorH[y][x] + 1;
         }
     // smooth the heights along the ramps (the nearest-pixel spread is stepped)
     {
@@ -448,12 +445,11 @@ const struct PortTableShape *PortBuildTableShape(void)
     for (y = 0; y < TH; y++)
         for (x = 0; x < TW; x++)
         {
-            if (!(s->ramp[y][x] & RAMP_ART))
-                s->bg2H[y][x] = s->floorH[y][x] + 0.2f;  // other BG2 art lies on the floor
-            else
-                s->bg2H[y][x] = s->rampH[y][x];
-            // BG1: just on top of the floor or the ramp under it.
-            s->capH[y][x] = ((s->ramp[y][x] & RAMP_ART) ? s->rampH[y][x] : s->floorH[y][x]) + 0.35f;
+            // The 3D view's sheets (drawn in the GBA's order, so they can
+            // share heights): BG2 raised where the ramps are, on the floor
+            // elsewhere; BG1 on the ramp under it, or the floor.
+            s->bg2H[y][x] = (s->ramp[y][x] & RAMP_ART) ? s->rampH[y][x] : 0;
+            s->capH[y][x] = s->bg2H[y][x];
         }
 
     fprintf(stderr, "JVPPBPort: 3D shape for field %d: %d ramp pixels from %d entry pixels\n", s->field, s->rampPixels,

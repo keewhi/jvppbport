@@ -432,9 +432,8 @@ static void InitWindow(void)
     if (PortViewMode() == PORT_VIEW_3D && !hidden)
 #endif
     {
-        // The 3D view (view3d.c) draws with SDL's GL renderer, which needs
-        // a depth buffer. (Any other renderer: the flat window view.)
-        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
+        // The 3D view (view3d.c) draws with SDL's GL renderer, smoothed
+        // with multisampling. (Any other renderer: the flat window view.)
         SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
         SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
 #ifdef _WIN32

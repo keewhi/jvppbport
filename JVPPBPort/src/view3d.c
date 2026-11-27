@@ -1,21 +1,31 @@
-// JVPPBPort: the 3D table ([Display] View=3D, see view.c).
+// JVPPBPort: the 3D table ([Display] View=3D, see view.c): the GBA's
+// picture as a lit diorama.
 //
 // The game and the software renderer (ppu.c) run exactly as in the other
-// views; only the last step differs. Each frame, the board's three
-// background layers and the table's sprites, which ppu.c already draws as
-// separate whole-table pictures, become four GL textures, laid over 3D
-// surfaces built once per table from the game's collision data
-// (view3d_maps.c):
+// views; only the last step differs. The GBA builds its picture from layers
+// stacked by priority, not from 3D shapes, and its art is already drawn as
+// if seen from an angle (wall faces, shading and shadows painted in, raised
+// ramps drawn shifted). So the 3D view keeps the GBA's layering and adds
+// depth around it rather than under it:
 //
-//   BG3 (the table's art)   on the floor: playfield at 0, raised walls, rim
-//   BG2 (the ramps)         on the ramps, bridges over the floor
-//   BG1 (rails, wall tops)  just above what is under it
-//   sprites                 each flat on the surface of its layer (by GBA priority)
-//
-// Each background surface is a grid of table pixels, one column ("voxel") per pixel;
-// where a layer has nothing the pixel is left out (alpha test), so the
-// floor shows under a ramp and the ball rolls under it. The GBA screen's own
-// parts (score row, banners, pause) are drawn flat on top by platform.c.
+//  - Each background layer is its own sheet, drawn in the GBA's order:
+//      BG3 (the table's art)  the floor, flat
+//      BG2 (the ramps)        raised where the ramps are, sloping down to the
+//                             floor at their ends; the rest of BG2 on the floor
+//      BG1 (rails)            on whatever is under it
+//    with the sprites of each priority right after the layers they're drawn
+//    over (3 after BG3, 2 after BG2, 0-1 last). Nothing uses a depth
+//    buffer, so nothing can clip or flicker: what the GBA draws in front is
+//    drawn in front. The tilted camera gives the layers real parallax.
+//  - Walls aren't built up; they are lit. A height map from the game's
+//    collision data (view3d_maps.c) gives the floor a light map: slopes lit
+//    from the top left as the art's own painted shading is, soft contact
+//    shade at the foot of walls, and the ramps' shadow on the floor. Every
+//    art pixel stays exactly where the GBA drew it.
+//  - Sprites: priority 2-3 (the ball, lights, the picture screen) lie on
+//    their surface; priority 0-1 (Pokémon, figures) stand as cards facing
+//    the camera, on a soft shadow.
+//  - The GBA screen's own parts (score row, banners, pause) go flat on top.
 //
 // GL is reached through SDL's renderer's context (GL ES 2 or desktop GL 2),
 // with the functions looked up at run time, so the program links no GL
@@ -83,6 +93,13 @@ typedef ptrdiff_t GLsizeiptr, GLintptr;
 #define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
 #define GL_UNPACK_ALIGNMENT 0x0CF5
 #define GL_UNPACK_ROW_LENGTH 0x0CF2
+#define GL_SRC_ALPHA 0x0302
+#define GL_ONE_MINUS_SRC_ALPHA 0x0303
+#define GL_BLEND_DST_RGB 0x80C8
+#define GL_BLEND_SRC_RGB 0x80C9
+#define GL_BLEND_DST_ALPHA 0x80CA
+#define GL_BLEND_SRC_ALPHA 0x80CB
+#define GL_TEXTURE1 0x84C1
 #define GL_TRUE 1
 #define GL_FALSE 0
 
@@ -93,6 +110,8 @@ typedef ptrdiff_t GLsizeiptr, GLintptr;
     X(void, glBindBuffer, (GLenum, GLuint)) \
     X(void, glBindFramebuffer, (GLenum, GLuint)) \
     X(void, glBindTexture, (GLenum, GLuint)) \
+    X(void, glBlendFunc, (GLenum, GLenum)) \
+    X(void, glBlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum)) \
     X(void, glBufferData, (GLenum, GLsizeiptr, const void *, GLenum)) \
     X(void, glClear, (GLbitfield)) \
     X(void, glClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) \
@@ -170,14 +189,18 @@ static const char *const sVertexSrc =
     "    vShade = aShade;\n"
     "}\n";
 
-// uClass < 0: draw where the layer has something; else only the sprites of
-// that priority group (their alpha, see PortTableLayerRgba).
+// uMode 0: a layer (drawn where it has something); 1: the sprites of one
+// priority group (uClass: their alpha, see PortTableLayerRgba); 2: a soft
+// shadow (vTex 0-1 across it, vShade its darkness).
 // The texture is read "sharp bilinear": each art pixel stays a solid square,
 // blended with its neighbour only over the last screen pixel at its edge
-// (uSharp: screen pixels per art pixel), so tilted surfaces don't shimmer
-// with uneven pixel sizes the way plain nearest-pixel reading does.
+// (uSharp: screen pixels per art pixel), so the tilted table doesn't shimmer
+// with uneven pixel sizes. uLight: the floor's light map (half brightness).
 static const char *const sFragmentSrc =
     "uniform sampler2D uTex;\n"
+    "uniform sampler2D uLight;\n"
+    "uniform float uUseLight;\n"
+    "uniform float uMode;\n"
     "uniform float uClass;\n"
     "uniform vec4 uFade;\n"
     "uniform vec2 uSize;\n"
@@ -185,19 +208,25 @@ static const char *const sFragmentSrc =
     "varying vec2 vTex;\n"
     "varying float vShade;\n"
     "void main() {\n"
+    "    if (uMode > 1.5) {\n"
+    "        float a = (1.0 - smoothstep(0.25, 1.0, length(vTex * 2.0 - 1.0))) * vShade;\n"
+    "        gl_FragColor = vec4(0.0, 0.0, 0.0, a * (1.0 - uFade.a));\n"
+    "        return;\n"
+    "    }\n"
     "    vec2 texel = vTex * uSize;\n"
     "    vec2 base = floor(texel);\n"
     "    vec2 dist = fract(texel) - 0.5;\n"
     "    float range = 0.5 - 0.5 / uSharp;\n"
     "    vec2 f = (dist - clamp(dist, -range, range)) * uSharp + 0.5;\n"
     "    vec4 c = texture2D(uTex, (base + f) / uSize);\n"
-    "    if (uClass < 0.0) { if (c.a < 0.5) discard; }\n"
+    "    if (uMode < 0.5) { if (c.a < 0.5) discard; }\n"
     "    else if (abs(c.a - uClass) > 0.15) discard;\n"
-    "    gl_FragColor = vec4(mix(c.rgb * vShade, uFade.rgb, uFade.a), 1.0);\n"
+    "    float l = vShade * mix(1.0, texture2D(uLight, vTex).r * 2.0, uUseLight);\n"
+    "    gl_FragColor = vec4(mix(c.rgb * l, uFade.rgb, uFade.a), 1.0);\n"
     "}\n";
 
 static GLuint sProgram;
-static GLint sUMvp, sUTex, sUClass, sUFade, sUSize, sUSharp;
+static GLint sUMvp, sUTex, sULight, sUUseLight, sUMode, sUClass, sUFade, sUSize, sUSharp;
 static int sIsEs;
 
 static GLuint Compile(GLenum type, const char *src)
@@ -222,11 +251,13 @@ static GLuint Compile(GLenum type, const char *src)
     return shader;
 }
 
-#define TILT_DEG 30.0f
+// ---- Camera ----
+
+#define TILT_DEG 30.0f   // from straight down
 #define FOV_DEG 34.0f
 #define WIDTH_MARGIN 1.03f
 
-// ---- Surfaces ----
+// ---- Sheets ----
 
 // One vertex: position (x, up the table, height), texture position, shade.
 struct Vertex
@@ -234,14 +265,14 @@ struct Vertex
     float x, y, z, u, v, shade;
 };
 
-enum { DECK_FLOOR, DECK_RAMP, DECK_BG2, DECK_CAP, DECK_RIM, NUM_DECKS };
-enum { TEX_BG1, TEX_BG2, TEX_BG3, TEX_SPRITES, NUM_TEX, TEX_OVERLAY = NUM_TEX };
-static const int sDeckTex[NUM_DECKS] = {TEX_BG3, TEX_BG2, TEX_BG2, TEX_BG1, TEX_BG3};
+enum { SHEET_RIM, SHEET_FLOOR, SHEET_BG2, SHEET_BG1, NUM_SHEETS };
+enum { TEX_BG1, TEX_BG2, TEX_BG3, TEX_SPRITES, NUM_TEX, TEX_OVERLAY = NUM_TEX, TEX_LIGHT, TEX_WHITE, NUM_GLTEX };
+static const int sSheetTex[NUM_SHEETS] = {TEX_BG3, TEX_BG3, TEX_BG2, TEX_BG1};
 static const float sSpriteClass[4] = {85 / 255.0f, 85 / 255.0f, 170 / 255.0f, 1.0f};  // by GBA priority
 
-static GLuint sBuffers[NUM_DECKS];
-static int sCounts[NUM_DECKS];
-static GLuint sTex[NUM_TEX + 1];
+static GLuint sBuffers[NUM_SHEETS];
+static int sCounts[NUM_SHEETS];
+static GLuint sTex[NUM_GLTEX];
 static GLuint sOverlayBuffer, sSpriteBuffer;
 static const struct PortTableShape *sShape;
 static uint32_t sTexData[NUM_TEX][TH * TW], sTexSent[NUM_TEX][TH * TW];
@@ -264,282 +295,229 @@ static void Put(float x, float y, float z, float u, float v, float shade)
     p->x = x, p->y = -y, p->z = z, p->u = u / TW, p->v = v / TH, p->shade = shade;
 }
 
-// A quad from 4 corners (counter-clockwise seen from outside), all with
-// the same texture spot or each its own.
-static void Quad(const float c[4][3], const float t[4][2], float shade)
+// An axis-aligned flat rectangle at height z, texture laid straight down
+// (or all one texture spot, if `spot`).
+static void FlatRect(float x0, float y0, float x1, float y1, float z, int spot, float su, float sv)
 {
-    static const int order[6] = {0, 1, 2, 0, 2, 3};
-    int i;
-    for (i = 0; i < 6; i++)
-        Put(c[order[i]][0], c[order[i]][1], c[order[i]][2], t[order[i]][0], t[order[i]][1], shade);
+    float u0 = spot ? su : x0, u1 = spot ? su : x1, v0 = spot ? sv : y0, v1 = spot ? sv : y1;
+
+    Put(x0, y1, z, u0, v1, 1), Put(x1, y1, z, u1, v1, 1), Put(x1, y0, z, u1, v0, 1);
+    Put(x0, y1, z, u0, v1, 1), Put(x1, y0, z, u1, v0, 1), Put(x0, y0, z, u0, v0, 1);
 }
 
-// ---- Surfaces: one smooth sheet per layer ----
-//
-// Every layer is a sheet over the table's pixel grid: corner heights are the
-// average of the pixels around them (of the same sheet), and the texture is
-// laid straight down onto it (u, v = x, y), so every art pixel sits where it
-// is on the GBA and nothing is stretched up a wall. Walls are slopes a few
-// pixels wide (view3d_maps.c), on which the art's own drawn wall edges lie.
-//
-// Light: per corner, from the slope (the light comes from up the table on
-// the left, as the art's own shading does), darkened where walls rise
-// close by (contact shade) and where a wall stands between the corner and
-// the light (shadow). Flat open floor gets exactly 1: the table's colors.
-
-#define LIGHT_X -0.45f  // toward the light, in table pixels (y down the table) and height
+// Light from the top left (toward the light: x left, y up the table, height),
+// as the art's own painted shading has it.
+#define LIGHT_X -0.45f
 #define LIGHT_Y -0.60f
 #define LIGHT_Z 0.66f
-#define SHADOW_RISE 0.75f  // the light's rise per table pixel toward it
-#define SHADOW_STEPS 18
-#define SHADOW_DARK 0.68f
-#define CONTACT_DARK 0.38f
+#define RELIEF 1.6f          // how strongly the height map's slopes are lit
+#define CONTACT_DARK 0.30f   // at the foot of walls
+#define RAMP_SHADOW 0.24f    // the ramps' shadow on the floor
 
-static float sScene[TH + 1][TW + 1];      // corner heights of what shades: floor and raised ramps
-static float sSceneBlur[TH + 1][TW + 1];  // ... averaged around (contact shade)
-
-static float SceneAt(float x, float y)
-{
-    int ix = (int)(x + 0.5f), iy = (int)(y + 0.5f);
-
-    if (ix < 0 || iy < 0 || ix > TW || iy > TH)
-        return 0;
-    return sScene[iy][ix];
-}
-
-static float Light(const float c[TH + 1][TW + 1], int x, int y)
+// Brightness of a surface of slope (gx, gy) (height per table pixel), flat = 1.
+static float SlopeLight(float gx, float gy)
 {
     static int ready;
-    static float lx, ly, lz, flat, sx, sy;
-    float gx, gy, nx, ny, nz, len, d, h = c[y][x], light, ao, shadow = 1;
-    int i;
+    static float lx, ly, lz, flat;
+    float nx = -gx, ny = -gy, nz = 1, len, d;
 
     if (!ready)
     {
         len = sqrtf(LIGHT_X * LIGHT_X + LIGHT_Y * LIGHT_Y + LIGHT_Z * LIGHT_Z);
         lx = LIGHT_X / len, ly = LIGHT_Y / len, lz = LIGHT_Z / len;
         flat = 0.45f + 0.55f * lz;
-        len = sqrtf(LIGHT_X * LIGHT_X + LIGHT_Y * LIGHT_Y);
-        sx = LIGHT_X / len, sy = LIGHT_Y / len;  // one table pixel toward the light
         ready = 1;
     }
-    gx = (c[y][x < TW ? x + 1 : x] - c[y][x > 0 ? x - 1 : x]) * 0.5f;
-    gy = (c[y < TH ? y + 1 : y][x] - c[y > 0 ? y - 1 : y][x]) * 0.5f;
-    nx = -gx, ny = -gy, nz = 1;
     len = sqrtf(nx * nx + ny * ny + nz * nz);
     d = (nx * lx + ny * ly + nz * lz) / len;
-    light = (0.45f + 0.55f * (d > 0 ? d : 0)) / flat;
-    d = (sSceneBlur[y][x] - h) / 3.0f;
-    ao = 1 - CONTACT_DARK * (d < 0 ? 0 : d > 1 ? 1 : d);
-    for (i = 2; i <= SHADOW_STEPS; i++)
-        if (SceneAt(x + i * sx, y + i * sy) > h + i * SHADOW_RISE + 0.3f)
-        {
-            shadow = SHADOW_DARK;
-            break;
-        }
-    light *= ao * shadow;
-    if (light < 0.3f)
-        light = 0.3f;
-    if (light > 1.35f)
-        light = 1.35f;
-    return roundf(light * 64) / 64;  // equal values let flat runs merge
+    return (0.45f + 0.55f * (d > 0 ? d : 0)) / flat;
 }
 
-static void BuildScene(const struct PortTableShape *s)
+static void Blur(float out[TH][TW], const float in[TH][TW], int r)
 {
-    static float px[TH][TW];
-    int x, y, dx, dy;
+    static float tmp[TH][TW];
+    int x, y, k;
 
     for (y = 0; y < TH; y++)
         for (x = 0; x < TW; x++)
-            px[y][x] = (s->ramp[y][x] & RAMP_ART) && s->rampH[y][x] > s->floorH[y][x] ? s->rampH[y][x] : s->floorH[y][x];
-    for (y = 0; y <= TH; y++)
-        for (x = 0; x <= TW; x++)
         {
             float sum = 0;
             int n = 0;
-            for (dy = -1; dy <= 0; dy++)
-                for (dx = -1; dx <= 0; dx++)
-                    if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH)
-                        sum += px[y + dy][x + dx], n++;
-            sScene[y][x] = sum / n;
+            for (k = -r; k <= r; k++)
+                if (x + k >= 0 && x + k < TW)
+                    sum += in[y][x + k], n++;
+            tmp[y][x] = sum / n;
         }
-    for (y = 0; y <= TH; y++)
-        for (x = 0; x <= TW; x++)
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
         {
             float sum = 0;
             int n = 0;
-            for (dy = -4; dy <= 4; dy++)
-                for (dx = -4; dx <= 4; dx++)
-                    if (x + dx >= 0 && y + dy >= 0 && x + dx <= TW && y + dy <= TH)
-                        sum += sScene[y + dy][x + dx], n++;
-            sSceneBlur[y][x] = sum / n;
+            for (k = -r; k <= r; k++)
+                if (y + k >= 0 && y + k < TH)
+                    sum += tmp[y + k][x], n++;
+            out[y][x] = sum / n;
         }
 }
 
-// One quad with its own corners, texture laid straight down.
-static void SheetQuad(int x0, int x1, int y, const float corner[TH + 1][TW + 1], const float light[TH + 1][TW + 1])
+// The floor's light map, from the table's height map: slopes, contact
+// shade, the ramps' shadow. Stored at half brightness (so up to 2x fits).
+static void BuildLightMap(const struct PortTableShape *s)
 {
-    static const int order[6] = {0, 1, 2, 0, 2, 3};
-    const float cx[4] = {x0, x1, x1, x0}, cy[4] = {y + 1, y + 1, y, y};
-    const float cz[4] = {corner[y + 1][x0], corner[y + 1][x1], corner[y][x1], corner[y][x0]};
-    const float cl[4] = {light[y + 1][x0], light[y + 1][x1], light[y][x1], light[y][x0]};
-    int k;
+    static float h[TH][TW], wide[TH][TW], shadow[TH][TW], soft[TH][TW];
+    static uint32_t pixels[TH * TW];
+    int x, y;
 
-    for (k = 0; k < 6; k++)
-        Put(cx[order[k]], cy[order[k]], cz[order[k]], cx[order[k]], cy[order[k]], cl[order[k]]);
+    Blur(h, s->floorH, 1);
+    Blur(wide, s->floorH, 4);
+    // the ramps' shadow: their raised art moved away from the light by their height
+    memset(shadow, 0, sizeof(shadow));
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            if ((s->ramp[y][x] & RAMP_ART) && s->rampH[y][x] > 1)
+            {
+                float k = s->rampH[y][x] * 0.9f;
+                int sx = (int)(x - LIGHT_X * k), sy = (int)(y - LIGHT_Y * k);
+                if (sx >= 0 && sy >= 0 && sx < TW && sy < TH)
+                    shadow[sy][sx] = 1;
+            }
+    Blur(soft, shadow, 2);
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+        {
+            float gx = (h[y][x < TW - 1 ? x + 1 : x] - h[y][x > 0 ? x - 1 : x]) * 0.5f * RELIEF;
+            float gy = (h[y < TH - 1 ? y + 1 : y][x] - h[y > 0 ? y - 1 : y][x]) * 0.5f * RELIEF;
+            float light = SlopeLight(gx, gy), d = (wide[y][x] - h[y][x]) / 3.0f;
+            int v;
+            light *= 1 - CONTACT_DARK * (d < 0 ? 0 : d > 1 ? 1 : d);
+            light *= 1 - RAMP_SHADOW * (soft[y][x] > 1 ? 1 : soft[y][x]);
+            if (light < 0.3f)
+                light = 0.3f;
+            if (light > 1.5f)
+                light = 1.5f;
+            v = (int)(light * 127.5f + 0.5f);
+            pixels[y * TW + x] = 0xFF000000u | v * 0x010101u;
+        }
+    p_glBindTexture(GL_TEXTURE_2D, sTex[TEX_LIGHT]);
+    p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TW, TH, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 }
 
-// A sheet over the pixels in `member` (all if NULL) at heights h. Where a
-// member pixel's neighbour isn't one, a skirt `skirt` deep hangs down (the
-// ramps' edges: they are bridges); 0: none.
-static void BuildSheet(const float h[TH][TW], const u8 member[TH][TW], float skirt)
+// A layer as a sheet at heights h over the whole table: corner heights the
+// average of the pixels around them, the texture laid straight down, each
+// corner lit by its slope; level runs merged. Where the layer has nothing
+// its pixels aren't drawn (the shader), so the sheet can cover the table.
+// Raised pixels (the ramps) share smooth corners, the average of the raised
+// pixels around each; the others lie flat at their own height. So neither a
+// ramp's edge nor the art beside it is pulled into a slope (which would
+// stretch its pixels).
+static void BuildSheet(const float h[TH][TW], const u8 raised[TH][TW])
 {
     static float corner[TH + 1][TW + 1], light[TH + 1][TW + 1];
     int x, y, x0, dx, dy;
 
-#define IN(px, py) ((px) >= 0 && (py) >= 0 && (px) < TW && (py) < TH && (!member || member[py][px]))
     for (y = 0; y <= TH; y++)
         for (x = 0; x <= TW; x++)
         {
-            float sum = 0;
-            int n = 0;
+            float sum = 0, rsum = 0;
+            int n = 0, rn = 0;
             for (dy = -1; dy <= 0; dy++)
                 for (dx = -1; dx <= 0; dx++)
-                    if (IN(x + dx, y + dy))
+                    if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH)
+                    {
                         sum += h[y + dy][x + dx], n++;
-            corner[y][x] = n ? sum / n : 0;
+                        if (raised[y + dy][x + dx])
+                            rsum += h[y + dy][x + dx], rn++;
+                    }
+            corner[y][x] = rn ? rsum / rn : sum / n;
         }
     for (y = 0; y <= TH; y++)
         for (x = 0; x <= TW; x++)
-            light[y][x] = Light(corner, x, y);
+        {
+            float gx = (corner[y][x < TW ? x + 1 : x] - corner[y][x > 0 ? x - 1 : x]) * 0.5f;
+            float gy = (corner[y < TH ? y + 1 : y][x] - corner[y > 0 ? y - 1 : y][x]) * 0.5f;
+            light[y][x] = roundf(SlopeLight(gx, gy) * 64) / 64;
+        }
     for (y = 0; y < TH; y++)
         for (x = 0; x < TW;)
         {
+            static const int order[6] = {0, 1, 2, 0, 2, 3};
             float c = corner[y][x], l = light[y][x];
-            if (!IN(x, y))
+            int k;
+            x0 = x++;
+            if (!raised[y][x0])
             {
-                x++;
+                // not raised: flat at its own height, all of a run at once (a
+                // pixel beside a ramp doesn't share the ramp's corners)
+                float z = h[y][x0];
+                while (x < TW && !raised[y][x] && h[y][x] == z)
+                    x++;
+                Put(x0, y + 1, z, x0, y + 1, 1), Put(x, y + 1, z, x, y + 1, 1), Put(x, y, z, x, y, 1);
+                Put(x0, y + 1, z, x0, y + 1, 1), Put(x, y, z, x, y, 1), Put(x0, y, z, x0, y, 1);
                 continue;
             }
-            x0 = x++;
-            // merge along the row while all corners stay level and lit alike
             if (corner[y + 1][x0] == c && light[y + 1][x0] == l)
-                while (x < TW && IN(x, y) && corner[y][x] == c && corner[y + 1][x] == c && light[y][x] == l
+                while (x < TW && raised[y][x] && corner[y][x] == c && corner[y + 1][x] == c && light[y][x] == l
                        && light[y + 1][x] == l && corner[y][x + 1] == c && corner[y + 1][x + 1] == c
                        && light[y][x + 1] == l && light[y + 1][x + 1] == l)
                     x++;
-            if (x - x0 > 1)
-                SheetQuad(x0, x, y, corner, light);
-            else
-                SheetQuad(x0, x0 + 1, y, corner, light);
-        }
-    if (skirt > 0)
-    {
-        for (y = 0; y < TH; y++)
-            for (x = 0; x < TW; x++)
             {
-                // each edge: the neighbour beyond it, its two corners (left to right seen from outside)
-                static const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-                static const int ed[4][4] = {{1, 1, 1, 0}, {0, 0, 0, 1}, {0, 1, 1, 1}, {1, 0, 0, 0}};
-                int d;
-                if (!IN(x, y))
-                    continue;
-                for (d = 0; d < 4; d++)
-                {
-                    int ax = x + ed[d][0], ay = y + ed[d][1], bx = x + ed[d][2], by = y + ed[d][3];
-                    float tu = x + 0.5f, tv = y + 0.5f, shade = 0.55f * light[ay][ax];
-                    if (IN(x + nb[d][0], y + nb[d][1]))
-                        continue;
-                    Put(ax, ay, corner[ay][ax] - skirt, tu, tv, shade);
-                    Put(bx, by, corner[by][bx] - skirt, tu, tv, shade);
-                    Put(bx, by, corner[by][bx], tu, tv, shade);
-                    Put(ax, ay, corner[ay][ax] - skirt, tu, tv, shade);
-                    Put(bx, by, corner[by][bx], tu, tv, shade);
-                    Put(ax, ay, corner[ay][ax], tu, tv, shade);
-                }
+                const float cx[4] = {x0, x, x, x0}, cy[4] = {y + 1, y + 1, y, y};
+                const float cz[4] = {corner[y + 1][x0], corner[y + 1][x], corner[y][x], corner[y][x0]};
+                const float cl[4] = {light[y + 1][x0], light[y + 1][x], light[y][x], light[y][x0]};
+                for (k = 0; k < 6; k++)
+                    Put(cx[order[k]], cy[order[k]], cz[order[k]], cx[order[k]], cy[order[k]], cl[order[k]]);
             }
-    }
-#undef IN
+        }
 }
 
-// Around the table: its rim carried on outwards (the edge pixels of the
-// art, stretched), so a tilted view never looks past the table into black.
-#define RIM_OUT 192.0f
-static void BuildRim(void)
+static void Upload(int sheet)
 {
-    // one color all round: the table's rim at the middle of its left edge
-    const float u = 1.5f, v = TH / 2 + 0.5f, h = sShape->floorH[TH / 2][1];
-    static const float r[4][4] = {
-        {-RIM_OUT, -RIM_OUT, 0, TH + RIM_OUT}, {TW, -RIM_OUT, TW + RIM_OUT, TH + RIM_OUT},
-        {0, -RIM_OUT, TW, 0}, {0, TH, TW, TH + RIM_OUT},
-    };
-    int i;
-
-    for (i = 0; i < 4; i++)
-    {
-        const float c[4][3] = {{r[i][0], r[i][3], h}, {r[i][2], r[i][3], h}, {r[i][2], r[i][1], h}, {r[i][0], r[i][1], h}};
-        const float t[4][2] = {{u, v}, {u, v}, {u, v}, {u, v}};
-        Quad(c, t, 1.0f);
-    }
-}
-
-static void Upload(int deck)
-{
-    if (!sBuffers[deck])
-        p_glGenBuffers(1, &sBuffers[deck]);
-    p_glBindBuffer(GL_ARRAY_BUFFER, sBuffers[deck]);
+    if (!sBuffers[sheet])
+        p_glGenBuffers(1, &sBuffers[sheet]);
+    p_glBindBuffer(GL_ARRAY_BUFFER, sBuffers[sheet]);
     p_glBufferData(GL_ARRAY_BUFFER, sVertCount * sizeof(struct Vertex), sVerts, GL_STATIC_DRAW);
-    sCounts[deck] = sVertCount;
+    sCounts[sheet] = sVertCount;
 }
+
+// Around the table: its rim carried on outwards in one color (the rim at the
+// middle of the table's left edge), so the tilted view never shows black.
+#define RIM_OUT 192.0f
 
 static void BuildSurfaces(void)
 {
-    static u8 member[TH][TW];
-    static uint32_t layer[TH * TW];
+    static u8 raised[TH][TW];
     const struct PortTableShape *s = sShape = PortBuildTableShape();
+    int x, y;
     Uint64 t0 = SDL_GetPerformanceCounter();
-    int x, y, d, total = 0;
+    int d, total = 0;
 
-    BuildScene(s);
-    for (d = 0; d < NUM_DECKS; d++)
+    BuildLightMap(s);
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            raised[y][x] = (s->ramp[y][x] & RAMP_ART) != 0;
+    for (d = 0; d < NUM_SHEETS; d++)
     {
         sVertCount = 0;
         switch (d)
         {
-        case DECK_FLOOR:
-            BuildSheet(s->floorH, NULL, 0);
+        case SHEET_RIM:
+            FlatRect(-RIM_OUT, -RIM_OUT, 0, TH + RIM_OUT, 0, 1, 1.5f, TH / 2 + 0.5f);
+            FlatRect(TW, -RIM_OUT, TW + RIM_OUT, TH + RIM_OUT, 0, 1, 1.5f, TH / 2 + 0.5f);
+            FlatRect(0, -RIM_OUT, TW, 0, 0, 1, 1.5f, TH / 2 + 0.5f);
+            FlatRect(0, TH, TW, TH + RIM_OUT, 0, 1, 1.5f, TH / 2 + 0.5f);
             break;
-        case DECK_RAMP:  // the raised ramp art, as bridges
-            for (y = 0; y < TH; y++)
-                for (x = 0; x < TW; x++)
-                    member[y][x] = (s->ramp[y][x] & RAMP_ART) != 0;
-            BuildSheet(s->rampH, member, 2.5f);
+        case SHEET_FLOOR:
+            FlatRect(0, 0, TW, TH, 0, 0, 0, 0);
             break;
-        case DECK_BG2:  // other BG2 art (where it is drawn now, a pixel round), on the floor
-        case DECK_CAP:  // BG1, just on what is under it
-            PortTableLayerRgba(d == DECK_BG2 ? 1 : 0, layer);
-            for (y = 0; y < TH; y++)
-                for (x = 0; x < TW; x++)
-                {
-                    int dx, dy, any = 0;
-                    for (dy = -1; dy <= 1 && !any; dy++)
-                        for (dx = -1; dx <= 1 && !any; dx++)
-                            if (x + dx >= 0 && y + dy >= 0 && x + dx < TW && y + dy < TH
-                                && (layer[(y + dy) * TW + x + dx] >> 24))
-                                any = 1;
-                    member[y][x] = any && !(d == DECK_BG2 && (s->ramp[y][x] & RAMP_ART));
-                }
-            BuildSheet(d == DECK_BG2 ? s->bg2H : s->capH, member, 0);
+        case SHEET_BG2:
+            BuildSheet(s->bg2H, raised);
             break;
-        case DECK_RIM:
-            BuildRim();
+        case SHEET_BG1:
+            BuildSheet(s->capH, raised);
             break;
         }
         Upload(d);
         total += sVertCount;
-        if (getenv("JVPPBPORT_3D_TRACE"))
-            fprintf(stderr, "JVPPBPort: 3D deck %d: %d triangles\n", d, sVertCount / 3);
     }
     p_glBindBuffer(GL_ARRAY_BUFFER, 0);
     sBuiltField = s->field;
@@ -551,9 +529,10 @@ static void BuildSurfaces(void)
 
 int PortView3dInit(void *renderer)
 {
+    static const uint32_t white = 0xFFFFFFFF;
     SDL_RendererInfo info;
     GLuint vs, fs;
-    GLint ok = 0, depth = 0;
+    GLint ok = 0;
     int i;
 
     if (sReady)
@@ -568,11 +547,6 @@ int PortView3dInit(void *renderer)
     }
     sIsEs = strcmp(info.name, "opengles2") == 0;
     if (!LoadGl())
-        return FALSE;
-    p_glGetIntegerv(GL_DEPTH_BITS, &depth);
-    if (depth < 16)
-        fprintf(stderr, "JVPPBPort: 3D view: depth buffer of %d bits\n", depth);
-    if (depth == 0)
         return FALSE;
     vs = Compile(GL_VERTEX_SHADER, sVertexSrc);
     fs = Compile(GL_FRAGMENT_SHADER, sFragmentSrc);
@@ -595,27 +569,34 @@ int PortView3dInit(void *renderer)
     }
     sUMvp = p_glGetUniformLocation(sProgram, "uMvp");
     sUTex = p_glGetUniformLocation(sProgram, "uTex");
+    sULight = p_glGetUniformLocation(sProgram, "uLight");
+    sUUseLight = p_glGetUniformLocation(sProgram, "uUseLight");
+    sUMode = p_glGetUniformLocation(sProgram, "uMode");
     sUClass = p_glGetUniformLocation(sProgram, "uClass");
     sUFade = p_glGetUniformLocation(sProgram, "uFade");
     sUSize = p_glGetUniformLocation(sProgram, "uSize");
     sUSharp = p_glGetUniformLocation(sProgram, "uSharp");
-    p_glGenTextures(NUM_TEX + 1, sTex);
+    p_glGenTextures(NUM_GLTEX, sTex);
     p_glGenBuffers(1, &sOverlayBuffer);
     p_glGenBuffers(1, &sSpriteBuffer);
-    for (i = 0; i <= NUM_TEX; i++)
+    for (i = 0; i < NUM_GLTEX; i++)
     {
         p_glBindTexture(GL_TEXTURE_2D, sTex[i]);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TW, TH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        if (i < NUM_TEX)
+        if (i == TEX_WHITE)
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+        else if (i < NUM_TEX)
+        {
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, TW, TH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
             memset(sTexSent[i], 0xFF, sizeof(sTexSent[i]));  // send everything the first time
+        }
     }
     p_glBindTexture(GL_TEXTURE_2D, 0);
     p_glUseProgram(0);
-    fprintf(stderr, "JVPPBPort: 3D view on %s, depth %d bits\n", info.name, depth);
+    fprintf(stderr, "JVPPBPort: 3D view on %s\n", info.name);
     sReady = TRUE;
     sFailed = FALSE;
     return TRUE;
@@ -666,7 +647,6 @@ static void Multiply(float out[16], const float a[16], const float b[16])
 // The camera: tilted back from straight down by TILT, aimed at the middle of
 // the window the flat view would show, far enough away that the table's
 // full width fits across the picture there.
-
 static void CameraMatrix(float out[16], float aspect, float focusX, float focusY)
 {
     float t = TILT_DEG * (float)M_PI / 180, f = 1.0f / tanf(FOV_DEG * (float)M_PI / 360);
@@ -682,7 +662,6 @@ static void CameraMatrix(float out[16], float aspect, float focusX, float focusY
     eye[2] = dist * cosf(t);
     fwd[0] = 0, fwd[1] = sinf(t), fwd[2] = -cosf(t);
     right[0] = 1, right[1] = 0, right[2] = 0;
-    // up = right x forward
     up[0] = right[1] * fwd[2] - right[2] * fwd[1];
     up[1] = right[2] * fwd[0] - right[0] * fwd[2];
     up[2] = right[0] * fwd[1] - right[1] * fwd[0];
@@ -705,83 +684,121 @@ static void CameraMatrix(float out[16], float aspect, float focusX, float focusY
     Multiply(out, proj, view);
 }
 
-// The table's sprites, at the height of the surface under their middle:
-//  - priority 2-3 (the ball, lights, the picture screen: things on the
-//    table) lie flat on it, between the layers the GBA draws them between:
-//    the ball (3) on the floor rolls under a ramp, on a ramp (2) over it;
-//  - priority 0-1 (Pokémon and other figures, drawn over everything) stand
-//    as cards turned to face the camera at their bottom edge, so they look
-//    exactly as the GBA drew them (the art is drawn for a view from the
-//    front, not from straight above), on a raised spot if they're on one.
-// Each is drawn only where the sprite texture has its own priority group.
-#define MAX_SPRITE_QUADS 128
-static void DrawSprites(void)
+static void Attribs(void)
 {
-    static struct PortSpriteRect rects[MAX_SPRITE_QUADS];
-    static struct Vertex verts[MAX_SPRITE_QUADS * 6];
-    int n = PortTableSpriteRects(rects, MAX_SPRITE_QUADS), i, cls;
-    int first[4] = {0}, count[4] = {0}, total = 0;
-
-    // grouped by priority class, so each group is one draw
-    for (cls = 0; cls < 4; cls++)
-    {
-        first[cls] = total;
-        for (i = 0; i < n; i++)
-        {
-            const struct PortSpriteRect *r = &rects[i];
-            int x0 = r->x < 0 ? 0 : r->x, y0 = r->y < 0 ? 0 : r->y;
-            int x1 = r->x + r->w > TW ? TW : r->x + r->w, y1 = r->y + r->h > TH ? TH : r->y + r->h;
-            int cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-            int pc = r->priority <= 1 ? 1 : r->priority;
-            float floorH, h;
-            if (pc != (cls <= 1 ? 1 : cls) || cls == 0)
-                continue;
-            if (cx >= TW) cx = TW - 1;
-            if (cy >= TH) cy = TH - 1;
-            floorH = sShape->floorH[cy][cx];
-            h = floorH;
-            if (sShape->ramp[cy][cx] && (r->priority <= 2) && sShape->rampH[cy][cx] > h)
-                h = sShape->rampH[cy][cx];
-            {
-                struct Vertex *v = &verts[total];
-                // Priority 2-3 sprites are on the table's surface (the ball,
-                // lights, the picture screen): flat, between the layers the
-                // GBA draws them between. 0-1 (Pokémon, figures): cards.
-                int decal = r->priority >= 2;
-                float tall = y1 - y0, t = TILT_DEG * (float)M_PI / 180;
-                // priority 3: over the table's art (BG3), under BG2 (+0.2)
-                // and BG1 (+0.35); priority 2: over BG2 and a ramp, under BG1
-                h += r->priority == 3 ? 0.08f : r->priority == 2 ? 0.27f : 0.5f;
-                float px[6] = {x0, x1, x1, x0, x1, x0}, tv[6] = {y1, y1, y0, y1, y0, y0};
-                float up[6] = {0, 0, 1, 0, 1, 1};
-                int k;
-                for (k = 0; k < 6; k++)
-                {
-                    v[k].x = px[k];
-                    v[k].y = -(y1 - up[k] * tall * (decal ? 1 : cosf(t)));
-                    v[k].z = decal ? h : h + up[k] * tall * sinf(t);
-                    v[k].u = px[k] / TW, v[k].v = tv[k] / TH, v[k].shade = 1;
-                }
-                total += 6;
-            }
-        }
-        count[cls] = total - first[cls];
-    }
-    if (!total)
-        return;
-    p_glBindTexture(GL_TEXTURE_2D, sTex[TEX_SPRITES]);
-    p_glBindBuffer(GL_ARRAY_BUFFER, sSpriteBuffer);
-    p_glBufferData(GL_ARRAY_BUFFER, total * sizeof(struct Vertex), verts, 0x88E8 /* GL_DYNAMIC_DRAW */);
     p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)0);
     p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)(3 * sizeof(float)));
     p_glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)(5 * sizeof(float)));
-    for (cls = 1; cls < 4; cls++)
+}
+
+static void DrawSheet(int sheet)
+{
+    if (!sCounts[sheet])
+        return;
+    p_glBindTexture(GL_TEXTURE_2D, sTex[sSheetTex[sheet]]);
+    p_glUniform1f(sUMode, 0);
+    p_glUniform1f(sUUseLight, sheet == SHEET_FLOOR ? 1.0f : 0.0f);
+    p_glBindBuffer(GL_ARRAY_BUFFER, sBuffers[sheet]);
+    Attribs();
+    p_glDrawArrays(GL_TRIANGLES, 0, sCounts[sheet]);
+}
+
+// ---- Sprites ----
+//
+// The table's sprites, drawn in the GBA's order: each priority right after
+// the layers it is drawn over, and within one, higher OAM numbers first
+// (lower ones are in front, as on the GBA). The height under a sprite is
+// that of its surface at its middle: a ramp where there is one under a
+// priority 0-2 sprite (the ball on a ramp is priority 2; on the floor, 3,
+// under the ramp), the floor otherwise.
+//  - Priority 2-3 (the ball, lights, the picture screen) lie flat on it.
+//  - Priority 0-1 (Pokémon, figures) stand on their bottom edge as cards
+//    leaning back to face the camera, so they look as the GBA drew them,
+//    on a soft shadow cast toward the bottom right (the light is top left).
+#define MAX_SPRITES 128
+#define CARD_SHADOW 0.30f
+
+static struct PortSpriteRect sRects[MAX_SPRITES];
+static int sRectCount;
+
+static float SurfaceUnder(const struct PortSpriteRect *r, int *x0, int *y0, int *x1, int *y1)
+{
+    int cx, cy;
+
+    *x0 = r->x < 0 ? 0 : r->x, *y0 = r->y < 0 ? 0 : r->y;
+    *x1 = r->x + r->w > TW ? TW : r->x + r->w, *y1 = r->y + r->h > TH ? TH : r->y + r->h;
+    cx = (*x0 + *x1) / 2, cy = (*y0 + *y1) / 2;
+    if (cx >= TW) cx = TW - 1;
+    if (cy >= TH) cy = TH - 1;
+    return r->priority <= 2 && sShape->ramp[cy][cx] ? sShape->rampH[cy][cx] : 0;
+}
+
+// Draws the sprites of one priority group (3, 2, or 1 for 0-1); shadows:
+// only their shadows.
+static void DrawSprites(int group, int shadows)
+{
+    static struct Vertex verts[MAX_SPRITES * 6];
+    float t = TILT_DEG * (float)M_PI / 180;
+    int i, n = 0;
+
+    for (i = sRectCount - 1; i >= 0; i--)
     {
-        if (!count[cls])
+        const struct PortSpriteRect *r = &sRects[i];
+        int x0, y0, x1, y1, k;
+        float h, tall;
+        struct Vertex *v = &verts[n];
+
+        if ((r->priority <= 1 ? 1 : r->priority) != group)
             continue;
-        p_glUniform1f(sUClass, sSpriteClass[cls]);
-        p_glDrawArrays(GL_TRIANGLES, first[cls], count[cls]);
+        h = SurfaceUnder(r, &x0, &y0, &x1, &y1);
+        tall = y1 - y0;
+        if (shadows)
+        {
+            // an ellipse at the card's foot, as wide as the sprite, cast a little away from the light
+            float w = (x1 - x0) * 0.95f, d = w * 0.38f, cx = (x0 + x1) * 0.5f + 1.5f, cy = y1 - 1.0f + 1.0f;
+            const float px[6] = {cx - w / 2, cx + w / 2, cx + w / 2, cx - w / 2, cx + w / 2, cx - w / 2};
+            const float py[6] = {cy + d / 2, cy + d / 2, cy - d / 2, cy + d / 2, cy - d / 2, cy - d / 2};
+            const float pu[6] = {0, 1, 1, 0, 1, 0}, pv[6] = {1, 1, 0, 1, 0, 0};
+            for (k = 0; k < 6; k++)
+            {
+                v[k].x = px[k], v[k].y = -py[k], v[k].z = h;
+                v[k].u = pu[k], v[k].v = pv[k], v[k].shade = CARD_SHADOW;
+            }
+        }
+        else
+        {
+            const float px[6] = {x0, x1, x1, x0, x1, x0}, tv[6] = {y1, y1, y0, y1, y0, y0};
+            const float up[6] = {0, 0, 1, 0, 1, 1};
+            int card = group == 1;
+            for (k = 0; k < 6; k++)
+            {
+                v[k].x = px[k];
+                v[k].y = -(y1 - up[k] * tall * (card ? cosf(t) : 1));
+                v[k].z = h + (card ? up[k] * tall * sinf(t) : 0);
+                v[k].u = px[k] / TW, v[k].v = tv[k] / TH, v[k].shade = 1;
+            }
+        }
+        n += 6;
     }
+    if (!n)
+        return;
+    p_glBindBuffer(GL_ARRAY_BUFFER, sSpriteBuffer);
+    p_glBufferData(GL_ARRAY_BUFFER, n * sizeof(struct Vertex), verts, 0x88E8 /* GL_DYNAMIC_DRAW */);
+    Attribs();
+    p_glUniform1f(sUUseLight, 0);
+    if (shadows)
+    {
+        p_glEnable(GL_BLEND);
+        p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        p_glUniform1f(sUMode, 2);
+        p_glDrawArrays(GL_TRIANGLES, 0, n);
+        p_glDisable(GL_BLEND);
+        return;
+    }
+    p_glBindTexture(GL_TEXTURE_2D, sTex[TEX_SPRITES]);
+    p_glUniform1f(sUMode, 1);
+    p_glUniform1f(sUClass, sSpriteClass[group]);
+    p_glDrawArrays(GL_TRIANGLES, 0, n);
 }
 
 // The GBA screen's parts (overlay: ow x oh, 0xAARRGGBB, alpha 0 where
@@ -790,10 +807,9 @@ static void DrawOverlay(const uint32_t *overlay, int ow, int oh)
 {
     static uint32_t rgba[TH * TW];
     static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    float u = 1, v = 1;
     const struct Vertex quad[6] = {
-        {-1, -1, 0, 0, v, 1}, {1, -1, 0, u, v, 1}, {1, 1, 0, u, 0, 1},
-        {-1, -1, 0, 0, v, 1}, {1, 1, 0, u, 0, 1}, {-1, 1, 0, 0, 0, 1},
+        {-1, -1, 0, 0, 1, 1}, {1, -1, 0, 1, 1, 1}, {1, 1, 0, 1, 0, 1},
+        {-1, -1, 0, 0, 1, 1}, {1, 1, 0, 1, 0, 1}, {-1, 1, 0, 0, 0, 1},
     };
     int i;
 
@@ -802,18 +818,16 @@ static void DrawOverlay(const uint32_t *overlay, int ow, int oh)
         uint32_t c = overlay[i];
         rgba[i] = (c & 0xFF00FF00) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16);
     }
-    p_glDisable(GL_DEPTH_TEST);
     p_glBindTexture(GL_TEXTURE_2D, sTex[TEX_OVERLAY]);
     p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     p_glUniformMatrix4fv(sUMvp, 1, GL_FALSE, ident);
-    p_glUniform2f(sUSize, ow, oh);
-    p_glUniform1f(sUClass, -1);
+    p_glUniform1f(sUMode, 0);
+    p_glUniform1f(sUUseLight, 0);
     p_glUniform4f(sUFade, 0, 0, 0, 0);
+    p_glUniform2f(sUSize, ow, oh);
     p_glBindBuffer(GL_ARRAY_BUFFER, sOverlayBuffer);
     p_glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
-    p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)0);
-    p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)(3 * sizeof(float)));
-    p_glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)(5 * sizeof(float)));
+    Attribs();
     p_glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
@@ -824,10 +838,11 @@ static void DrawOverlay(const uint32_t *overlay, int ow, int oh)
 void PortView3dDraw(int outW, int outH, float px, float py, float pw, float ph, int dx, int dy,
                     const uint32_t *overlay, int ow, int oh)
 {
-    GLint program, arrayBuf, elementBuf, activeTex, tex0, viewport[4], scissor[4], fbo, attribOn[4], depthMask;
+    GLint program, arrayBuf, elementBuf, activeTex, tex0, tex1, viewport[4], scissor[4], fbo, attribOn[4];
+    GLint blendSrc, blendDst, blendSrcA, blendDstA;
     GLboolean blend, depthTest, cull, scissorTest;
     float mvp[16], fade;
-    int i, d, fadeLevel;
+    int i, fadeLevel;
 
     if (!sReady)
         return;
@@ -836,12 +851,17 @@ void PortView3dDraw(int outW, int outH, float px, float py, float pw, float ph, 
     p_glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuf);
     p_glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elementBuf);
     p_glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
+    p_glActiveTexture(GL_TEXTURE1);
+    p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex1);
     p_glActiveTexture(GL_TEXTURE0);
     p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
     p_glGetIntegerv(GL_VIEWPORT, viewport);
     p_glGetIntegerv(GL_SCISSOR_BOX, scissor);
     p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
-    p_glGetIntegerv(GL_DEPTH_WRITEMASK, &depthMask);
+    p_glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrc);
+    p_glGetIntegerv(GL_BLEND_DST_RGB, &blendDst);
+    p_glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcA);
+    p_glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstA);
     for (i = 0; i < 4; i++)
         p_glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attribOn[i]);
     blend = p_glIsEnabled(GL_BLEND);
@@ -852,58 +872,56 @@ void PortView3dDraw(int outW, int outH, float px, float py, float pw, float ph, 
     if (sBuiltField != gMain.selectedField)
         BuildSurfaces();
     UpdateTextures();
+    sRectCount = PortTableSpriteRects(sRects, MAX_SPRITES);
 
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     p_glDisable(GL_BLEND);
     p_glDisable(GL_CULL_FACE);
+    p_glDisable(GL_DEPTH_TEST);  // drawn in the GBA's order instead
     p_glDisable(GL_SCISSOR_TEST);
     p_glViewport(0, 0, outW, outH);
-    p_glDepthMask(GL_TRUE);
     p_glClearColor(0, 0, 0, 1);
-    p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    p_glClear(GL_COLOR_BUFFER_BIT);
     // The picture's rectangle (GL counts rows from the bottom).
     p_glViewport((GLint)px, (GLint)(outH - py - ph), (GLsizei)pw, (GLsizei)ph);
     p_glEnable(GL_SCISSOR_TEST);
     p_glScissor((GLint)px, (GLint)(outH - py - ph), (GLsizei)pw, (GLsizei)ph);
-    p_glEnable(GL_DEPTH_TEST);
-    p_glDepthFunc(GL_LEQUAL);
 
     CameraMatrix(mvp, pw / ph, TW / 2.0f - dx, PortFollowTop() + PortFollowHeight() / 2.0f - dy);
     p_glUseProgram(sProgram);
     p_glUniformMatrix4fv(sUMvp, 1, GL_FALSE, mvp);
     p_glUniform1i(sUTex, 0);
+    p_glUniform1i(sULight, 1);
     p_glUniform2f(sUSize, TW, TH);
     p_glUniform1f(sUSharp, pw / TW > 1 ? pw / TW : 1);
     fadeLevel = PortTableFade();
     fade = (fadeLevel < 0 ? -fadeLevel : fadeLevel) / 16.0f;
     p_glUniform4f(sUFade, fadeLevel > 0 ? 1 : 0, fadeLevel > 0 ? 1 : 0, fadeLevel > 0 ? 1 : 0, fade);
-    for (i = 0; i < 4; i++)
-        if (i > 2)
-            p_glDisableVertexAttribArray(i);
+    p_glActiveTexture(GL_TEXTURE1);
+    p_glBindTexture(GL_TEXTURE_2D, sTex[TEX_LIGHT]);
+    p_glActiveTexture(GL_TEXTURE0);
+    p_glDisableVertexAttribArray(3);
     for (i = 0; i < 3; i++)
         p_glEnableVertexAttribArray(i);
-    for (d = 0; d < NUM_DECKS; d++)
-    {
-        if (!sCounts[d])
-            continue;
-        p_glBindTexture(GL_TEXTURE_2D, sTex[sDeckTex[d]]);
-        p_glUniform1f(sUClass, -1);
-        p_glBindBuffer(GL_ARRAY_BUFFER, sBuffers[d]);
-        p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)0);
-        p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)(3 * sizeof(float)));
-        p_glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(struct Vertex), (void *)(5 * sizeof(float)));
-        p_glDrawArrays(GL_TRIANGLES, 0, sCounts[d]);
-    }
-    DrawSprites();
+
+    // The GBA's order: BG3, its sprites (3), BG2, sprites 2, BG1, sprites 0-1.
+    DrawSheet(SHEET_RIM);
+    DrawSheet(SHEET_FLOOR);
+    DrawSprites(3, FALSE);
+    DrawSheet(SHEET_BG2);
+    DrawSprites(2, FALSE);
+    DrawSheet(SHEET_BG1);
+    DrawSprites(1, TRUE);
+    DrawSprites(1, FALSE);
     if (overlay)
         DrawOverlay(overlay, ow, oh);
 
     // Put SDL's state back.
     for (i = 0; i < 4; i++)
         (attribOn[i] ? p_glEnableVertexAttribArray : p_glDisableVertexAttribArray)(i);
-    p_glDepthMask(depthMask ? GL_TRUE : GL_FALSE);
     (depthTest ? p_glEnable : p_glDisable)(GL_DEPTH_TEST);
     (blend ? p_glEnable : p_glDisable)(GL_BLEND);
+    p_glBlendFuncSeparate(blendSrc, blendDst, blendSrcA, blendDstA);
     (cull ? p_glEnable : p_glDisable)(GL_CULL_FACE);
     (scissorTest ? p_glEnable : p_glDisable)(GL_SCISSOR_TEST);
     p_glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
@@ -911,6 +929,9 @@ void PortView3dDraw(int outW, int outH, float px, float py, float pw, float ph, 
     p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     p_glBindBuffer(GL_ARRAY_BUFFER, arrayBuf);
     p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elementBuf);
+    p_glActiveTexture(GL_TEXTURE1);
+    p_glBindTexture(GL_TEXTURE_2D, tex1);
+    p_glActiveTexture(GL_TEXTURE0);
     p_glBindTexture(GL_TEXTURE_2D, tex0);
     p_glActiveTexture(activeTex);
     p_glUseProgram(program);

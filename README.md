@@ -49,10 +49,12 @@ before: its state was compared frame by frame with the original port's):
 * **VIEW = FOLLOW**: a window onto the table that follows the ball, the
   table's full width and as tall as the screen's shape allows (256 x 192 on
   a 4:3 screen: 1024 x 768 is exactly 4x), placed from the game's own camera.
-* **VIEW = 3D**: the same window as a tilted 3D table. Walls, ramps and
-  everything on the table get their height from the game's own collision
-  data, worked out when a table loads; the ball rolls under a ramp or over
-  it just as on the GBA. Needs GL ES 2 (or GL 2); otherwise FOLLOW is used.
+* **VIEW = 3D**: the same window as a lit diorama of the GBA's own layers:
+  the table's art as a floor, the ramps raised over it with real parallax,
+  Pokémon standing as cards on soft shadows, walls lit from a height map
+  worked out from the game's collision data, all drawn in the GBA's own
+  layer order (so nothing clips). The ball rolls under a ramp or over it
+  just as on the GBA. Needs GL ES 2 (or GL 2); otherwise FOLLOW is used.
 
 Set in `jvppbport.ini` (`[Display] View=Table|Follow|3D`), or on handhelds
 in Options -> SCREEN -> VIEW. Handhelds start in 3D; PC and Android keep
