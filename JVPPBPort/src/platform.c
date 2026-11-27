@@ -409,7 +409,11 @@ static void InitWindow(void)
         fprintf(stderr, "JVPPBPort: SDL_Init failed: %s\n", SDL_GetError());
         exit(1);
     }
+#ifdef PORT_HANDHELD
+    if (!hidden)  // the view can be switched to 3D in Options
+#else
     if (PortViewMode() == PORT_VIEW_3D && !hidden)
+#endif
     {
         // The 3D view (view3d.c) draws with SDL's GL renderer, which needs
         // a depth buffer. (Any other renderer: the flat window view.)

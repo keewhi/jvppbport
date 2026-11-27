@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "name": "jvppbport.zip",
+  "items": ["Pokemon Pinball RS.sh", "jvppbport"],
+  "items_opt": [],
+  "attr": {
+    "title": "Pokemon Pinball: Ruby & Sapphire (JVPPBPort)",
+    "porter": ["keewhi"],
+    "desc": "Native port of Pokemon Pinball: Ruby & Sapphire built on the pret decompilation, with a ball-following camera and an optional 3D table. Requires your own US ROM.",
+    "inst": "Copy your US ROM (.gba) into ports/jvppbport.",
+    "genres": ["arcade"],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": null,
+    "reqs": [],
+    "arch": ["aarch64"]
+  }
+}

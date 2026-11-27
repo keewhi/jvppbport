@@ -17,6 +17,9 @@
 //     FILTER  < OFF / LCD / GBA >        the LCD filter (lcd.c)
 //     SCALE   < FILL / SNAP FILL / 1X / 2X ... >  the picture's scale (platform.c, touch.c)
 //     BONUS STAGE < ORIGINAL / FULL >    the GBA's moving window or the whole stage (layouts.c)
+//     VIEW < TABLE / FOLLOW / 3D >       handhelds, in place of FULLSCREEN and
+//                                        TATE MODE: the whole table, a window
+//                                        following the ball, or 3D (view.c)
 //     (a note under SCALE: filters look best at whole-number scales)
 //   MENU KEYS
 //     UP ... R    the keys of each menu action (input.c); A sets them
@@ -79,16 +82,24 @@ int PortScreenRows(void)
 {
     if (!gPortStaticView)
         return 0;  // JVPPBPORT_GBAVIEW: no room under the GBA screen
+#ifdef PORT_HANDHELD
+    return 5;
+#endif
     return PortTouchEnabled() ? 4 : 6;
 }
 
-// SCREEN's rows: touch screens start at FILTER.
-enum { SCREEN_FULLSCREEN, SCREEN_TATE, SCREEN_FILTER, SCREEN_SCALE, SCREEN_BONUS, SCREEN_CONFIRM };
+// SCREEN's rows: touch screens start at FILTER; handhelds have VIEW first.
+enum { SCREEN_FULLSCREEN, SCREEN_TATE, SCREEN_FILTER, SCREEN_SCALE, SCREEN_BONUS, SCREEN_CONFIRM, SCREEN_VIEW };
 
 static int ScreenItem(int i)
 {
+#ifdef PORT_HANDHELD
+    return i == 0 ? SCREEN_VIEW : SCREEN_FILTER + i - 1;
+#endif
     return PortTouchEnabled() ? SCREEN_FILTER + i : i;
 }
+
+static const char *const sViewNames[3] = {"TABLE", "FOLLOW", "3D"};
 
 int PortMenuKeyRows(void)
 {
@@ -278,7 +289,7 @@ int PortOptionsRowKeysX(int row)
 
 // SCREEN's rows show what's being chosen; it's put to use by CONFIRM CHANGES
 // (or SAVE on leaving).
-static struct { int fullscreen, tate, filter, scale, bonus; } sPending;
+static struct { int fullscreen, tate, filter, scale, bonus, view; } sPending;
 static int sEdited;
 
 static void PendingRead(void)
@@ -290,6 +301,7 @@ static void PendingRead(void)
     sPending.filter = PortLcdFilter();
     sPending.scale = PortScaleMode();
     sPending.bonus = PortBonusFull();
+    sPending.view = PortViewMode();
 }
 
 static int PictureEdited(void)
@@ -325,6 +337,8 @@ int PortOptionsApply(int leaveOnKeep)
     PortSetLcdFilter(sPending.filter);
     if (sPending.bonus != PortBonusFull())
         PortSetBonusFull(sPending.bonus);
+    if (sPending.view != PortViewMode())
+        PortSetViewMode(sPending.view);
     return ask;
 }
 
@@ -352,6 +366,8 @@ const char *PortOptionsRowLabel(int row)
         return "BONUS STAGE";
     case SCREEN_CONFIRM:
         return "CONFIRM CHANGES";
+    case SCREEN_VIEW:
+        return "VIEW";
     }
     return "SCALE";
 }
@@ -396,6 +412,8 @@ const char *PortOptionsRowValue(int row)
         return sPending.bonus ? "FULL" : "ORIGINAL";
     case SCREEN_CONFIRM:
         return "";
+    case SCREEN_VIEW:
+        return sViewNames[sPending.view];
     }
     if (sPending.scale == 0)
         return "FILL";
@@ -471,6 +489,9 @@ int PortOptionsRowChange(int row, int dir)
     case SCREEN_BONUS:
         sPending.bonus = !sPending.bonus;
         break;
+    case SCREEN_VIEW:
+        sPending.view = (sPending.view + dir + 3) % 3;
+        break;
     case SCREEN_FILTER:
         sPending.filter = (sPending.filter + dir + PORT_LCD_COUNT) % PORT_LCD_COUNT;
         break;
@@ -490,7 +511,7 @@ int PortOptionsRowChange(int row, int dir)
         break;
     }
     }
-    sEdited = PictureEdited() || sPending.bonus != PortBonusFull();
+    sEdited = PictureEdited() || sPending.bonus != PortBonusFull() || sPending.view != PortViewMode();
     return 1;
 }
 
@@ -513,6 +534,8 @@ int PortOptionsRowEdited(int row)
         return sPending.scale != PortScaleMode();
     case SCREEN_BONUS:
         return sPending.bonus != PortBonusFull();
+    case SCREEN_VIEW:
+        return sPending.view != PortViewMode();
     }
     return 0;
 }

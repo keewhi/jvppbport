@@ -424,9 +424,10 @@ static int PollJob(int i, int stop)
 #else
 extern char **environ;
 
-#ifdef __ANDROID__
-// An app can't start its own program file on Android, so the copy is made
-// with fork() alone: it starts as an exact copy of this program (still at
+#if defined(__ANDROID__) || defined(PORT_HANDHELD)
+// An app can't start its own program file on Android (and on handhelds a
+// second program can't open a window while the game holds the screen), so
+// the copy is made with fork() alone: it starts as an exact copy of this program (still at
 // the setup screen, the game not yet started) and runs the game again from
 // the start without a window (PortRunForkedCopy).
 static int StartJob(int i)

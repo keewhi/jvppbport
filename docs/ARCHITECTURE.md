@@ -80,6 +80,29 @@ same) but draws differently:
 - Objects the GBA only animates near the camera now always animate. This
   changes no ball physics.
 
+## Window and 3D views (this branch)
+
+- `view.c`: the view setting and the window onto the table (FOLLOW and 3D).
+  The window's top is the game's camera (BG3's scroll) widened from 160 rows
+  to the window's height around the same middle; staticview.c puts the GBA
+  screen (banners, pause, score row) in the window instead of the middle of
+  the table, and platform.c shows only those rows.
+- `view3d_maps.c`: the 3D shape, from the collision maps (512x512 half-pixel
+  pages; page p of board layer l is collision slot l + p, as the game reads
+  them). Walls are outlines there, so the playfield is a flood fill from
+  the ball; ramp lanes are the open pixels of layer 2 with a wall close on
+  both sides, flood-filled from layer 0's "up a layer" zones, their height
+  from the distance to their ends. JVPPBPORT_MAPDUMP=frame writes pictures
+  of all of it.
+- `view3d.c`: ppu.c already draws BG1-BG3 and the table's sprites as
+  separate whole-table pictures; these become GL textures on per-pixel
+  columns (BG3 on the floor, BG2 on the ramps, BG1 just above), and each
+  table sprite a flat quad on the surface of its layer (GBA priority 3 the
+  floor, 2 a ramp). ppu.c marks the board pixels the GBA screen drew on
+  (PortOverlayMask); those go flat on top. GL goes through SDL's renderer's
+  context, functions loaded at run time; the whole 3D frame is GL, SDL only
+  presents it.
+
 ## Menus and layouts
 
 `layouts.c` re-lays out the short screens (title, Field Select, Pokédex,

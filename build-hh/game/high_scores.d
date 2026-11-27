@@ -1,0 +1,62 @@
+build-hh/game/high_scores.o: src/high_scores.c \
+ JVPPBPort/include/jvppbport_layout.h include/global.h include/gba/gba.h \
+ include/gba/gba_c_defines.h JVPPBPort/include/jvppbport_hw.h \
+ include/gba/defines.h include/gba/io_reg.h include/gba/types.h \
+ include/gba/oam_types.h include/gba/multiboot.h include/gba/syscall.h \
+ include/gba/macro.h include/gba/isagbprint.h include/types.h \
+ include/functions.h include/variables.h include/gba/m4a_internal.h \
+ include/gba/gba.h include/constants/areas.h include/constants/fields.h \
+ include/constants/high_scores.h include/constants/pinball_game.h \
+ include/constants/global.h include/constants/ereader.h \
+ include/constants/pinball_inputs.h include/constants/numbers.h \
+ include/constants/palette_mappings.h \
+ include/constants/mem_layout/shared.h include/functions.h include/link.h \
+ include/main.h include/global.h include/constants/species.h \
+ include/constants/sprite_groups.h include/m4a.h include/variables.h \
+ include/constants/bg_music.h include/constants/fields.h \
+ include/constants/sprite_groups.h include/constants/score.h \
+ include/constants/numbers.h include/constants/mem_layout/high_score.h \
+ include/constants/mem_layout/shared.h
+JVPPBPort/include/jvppbport_layout.h:
+include/global.h:
+include/gba/gba.h:
+include/gba/gba_c_defines.h:
+JVPPBPort/include/jvppbport_hw.h:
+include/gba/defines.h:
+include/gba/io_reg.h:
+include/gba/types.h:
+include/gba/oam_types.h:
+include/gba/multiboot.h:
+include/gba/syscall.h:
+include/gba/macro.h:
+include/gba/isagbprint.h:
+include/types.h:
+include/functions.h:
+include/variables.h:
+include/gba/m4a_internal.h:
+include/gba/gba.h:
+include/constants/areas.h:
+include/constants/fields.h:
+include/constants/high_scores.h:
+include/constants/pinball_game.h:
+include/constants/global.h:
+include/constants/ereader.h:
+include/constants/pinball_inputs.h:
+include/constants/numbers.h:
+include/constants/palette_mappings.h:
+include/constants/mem_layout/shared.h:
+include/functions.h:
+include/link.h:
+include/main.h:
+include/global.h:
+include/constants/species.h:
+include/constants/sprite_groups.h:
+include/m4a.h:
+include/variables.h:
+include/constants/bg_music.h:
+include/constants/fields.h:
+include/constants/sprite_groups.h:
+include/constants/score.h:
+include/constants/numbers.h:
+include/constants/mem_layout/high_score.h:
+include/constants/mem_layout/shared.h:

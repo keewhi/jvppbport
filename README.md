@@ -38,6 +38,26 @@ or The Pokémon Company.
 * The e-Reader exclusive Pokémon can be unlocked (see
   [Super-rare Pokémon](#super-rare-pokémon-and-the-e-reader-exclusives)).
 
+## This branch: handhelds, follow camera and 3D table
+
+This fork adds three things, all drawing only (the game plays exactly as
+before: its state was compared frame by frame with the original port's):
+
+* **Linux handhelds through PortMaster** (TrimUI Brick and others):
+  `make portmaster`, see [packaging/portmaster/BUILDING.md](packaging/portmaster/BUILDING.md)
+  and the player's [README](packaging/portmaster/jvppbport/README.md).
+* **VIEW = FOLLOW**: a window onto the table that follows the ball, the
+  table's full width and as tall as the screen's shape allows (256 x 192 on
+  a 4:3 screen: 1024 x 768 is exactly 4x), placed from the game's own camera.
+* **VIEW = 3D**: the same window as a tilted 3D table. Walls, ramps and
+  everything on the table get their height from the game's own collision
+  data, worked out when a table loads; the ball rolls under a ramp or over
+  it just as on the GBA. Needs GL ES 2 (or GL 2); otherwise FOLLOW is used.
+
+Set in `jvppbport.ini` (`[Display] View=Table|Follow|3D`), or on handhelds
+in Options -> SCREEN -> VIEW. Handhelds start in 3D; PC and Android keep
+the whole table. Bonus stages are drawn as before.
+
 ## Getting started (Windows)
 
 1. Download the Windows zip from [Releases](../../releases) and unzip it anywhere.
