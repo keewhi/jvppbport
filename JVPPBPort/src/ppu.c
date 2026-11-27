@@ -73,6 +73,45 @@ static void RenderTextBg(int bg, int line, int hofs, int vofs, int count, int st
     int x;
 
     streamed = streamed && charBlock == 2 && !is8bpp;
+    if (!is8bpp)
+    {
+        // 4 bits per pixel (all the boards): the map entry and the tile's
+        // row of 4 bytes are looked up once per tile, not per pixel.
+        int lastCell = -1;
+        u16 entry = 0;
+        const u8 *row = NULL;
+        u16 palBase = 0;
+        for (x = 0; x < count; x++)
+        {
+            int bx = (x + hofs) & (width - 1), cell = bx >> 3, px, colorIndex;
+            u8 pair;
+            if (cell != lastCell)
+            {
+                int block = (bx >> 8) + ((y >> 8) * (width >> 8)), tile, py = y & 7;
+                const u16 *map = (const u16 *)&gPortVram[(screenBase + block * 0x800) & 0xFFFF];
+                const u8 *board;
+                entry = map[((y & 255) >> 3) * 32 + ((bx & 255) >> 3)];
+                tile = entry & 0x3FF;
+                if (entry & 0x800)
+                    py = 7 - py;
+                board = streamed && tile < STREAMED_SLOTS * 32 ? PortStreamedTile(tile, y >> 3) : NULL;
+                row = board ? board + py * 4 : &chars[(tile * 32 + py * 4) & 0xFFFF];
+                palBase = (entry >> 12) * 16;
+                lastCell = cell;
+            }
+            px = bx & 7;
+            if (entry & 0x400)
+                px = 7 - px;
+            pair = row[px >> 1];
+            colorIndex = (px & 1) ? (pair >> 4) : (pair & 0xF);
+            if (colorIndex == 0)
+                continue;
+            out[x].color = BgPaletteColor(colorIndex + palBase);
+            out[x].opaque = TRUE;
+            out[x].priority = priority;
+        }
+        return;
+    }
     for (x = 0; x < count; x++)
     {
         int bx = (x + hofs) & (width - 1);
@@ -511,6 +550,8 @@ static struct Pixel sTableSprites[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
 // pause) were drawn on this frame: the 3D view draws those flat on top.
 static u8 sOverlay[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
 static struct BlendRegs sTableRegs;  // the blend registers the table was drawn with this frame
+static int sRowFrom, sRowTo = PORT_TABLE_HEIGHT;  // the board rows drawn this frame
+static int sGbaScreen;  // this frame is the GBA's own screen (GbaScreenShown)
 // The HUD's pixels (see TakeHudPixels), by GBA screen line.
 static struct Pixel sHud[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
 static struct BlendRegs sHudRegs[PORT_SCREEN_HEIGHT];
@@ -559,6 +600,25 @@ static int MainBoardShown(void)
 }
 
 static void KeepTable(const struct BlendRegs *regs);
+
+// Handhelds, in the window views: menus and bonus stages (with BONUS STAGE
+// ORIGINAL) are shown as the GBA's own 240x160 screen, not rearranged for a
+// tall window: on a 4:3 screen that is exactly 4x (960x640 on 1024x768).
+// Options keeps its tall layout (the port's boxes are under the GBA screen).
+static int GbaScreenShown(void)
+{
+#ifdef PORT_HANDHELD
+    if (!gPortStaticView || PortViewMode() == PORT_VIEW_TABLE || MainBoardShown())
+        return FALSE;
+    if (gMain.mainState == STATE_OPTIONS)
+        return FALSE;
+    if (gMain.mainState == STATE_GAME_MAIN || gMain.mainState == STATE_GAME_IDLE)
+        return gMain.selectedField >= FIELD_BONUS_START && !PortBonusFull();
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
 
 // ---- Short screens rearranged by a layout ----
 
@@ -1196,6 +1256,68 @@ void PortRenderEnd(void)
         memcpy(&sCanvas[y * width], &sCanvas[(y1 - 1) * width], width * 4);
 }
 
+// BGR555 -> 0xFFRRGGBB, all 32768 colors (filled once).
+static u32 sArgb[0x8000];
+
+static void FillArgbTable(void)
+{
+    int c;
+
+    if (sArgb[0x7FFF])
+        return;
+    for (c = 0; c < 0x8000; c++)
+        sArgb[c] = ToArgb(c);
+}
+
+// The board layers and the table's sprites of one table row into the canvas,
+// as Composite would, quickly: without a blend between two layers (the GBA's
+// alpha effect, or a semi-transparent sprite over a target), the front-most
+// pixel is the answer, and each background has one priority for all of its
+// pixels. Pixels that do blend go through Composite.
+static void CompositeTableRow(int ty, uint32_t *out, const struct BlendRegs *regs)
+{
+    int order[3], n = 0, p, bg, x, fade = 0;
+    const struct Pixel *px[5];
+
+    for (p = 0; p < 4; p++)  // the backgrounds front to back: priority, then number
+        for (bg = 1; bg < 4; bg++)
+            if ((regs->dispcnt & (DISPCNT_BG0_ON << bg)) && (IO16(REG_OFFSET_BG0CNT + bg * 2) & 3) == p)
+                order[n++] = bg;
+    if (regs->effect == 2 || regs->effect == 3)
+        fade = regs->effect;
+    px[LAYER_BG0] = &sClear;
+    for (x = 0; x < PORT_TABLE_WIDTH; x++)
+    {
+        const struct Pixel *obj = &sTableSprites[ty][x], *top = NULL;
+        int topLayer = LAYER_BD, k;
+        u16 color;
+
+        if (regs->effect == 1 || (obj->opaque && obj->semiTransparent))
+        {
+            for (bg = 1; bg < 4; bg++)
+                px[bg] = &sBoard[bg - 1][ty][x];
+            px[LAYER_OBJ] = obj;
+            out[x] = Composite(px, regs);
+            continue;
+        }
+        for (k = 0; k < n; k++)
+        {
+            const struct Pixel *b = &sBoard[order[k] - 1][ty][x];
+            if (b->opaque)
+            {
+                top = b, topLayer = order[k];
+                break;
+            }
+        }
+        if (obj->opaque && (!top || obj->priority <= top->priority))
+            top = obj, topLayer = LAYER_OBJ;
+        color = top ? top->color : regs->backdrop;
+        if (fade && (regs->bldcnt & (1 << topLayer)))
+            color = fade == 2 ? Brighten(color, regs->evy) : Darken(color, regs->evy);
+        out[x] = sArgb[color & 0x7FFF];
+    }
+}
+
 void PortRenderBegin(uint32_t *canvas)
 {
     int width, height, menu;
@@ -1204,10 +1326,12 @@ void PortRenderBegin(uint32_t *canvas)
     int i, x, y, bg;
     int wasTable, cameraX, cameraY;
 
-    // A game keeps the table's canvas; everything else gets the menu size.
+    // A game keeps the table's canvas; everything else gets the menu size
+    // (or the GBA's, GbaScreenShown).
     menu = !MainBoardShown() && gMain.mainState != STATE_GAME_MAIN;
-    sFrameW = menu ? sMenuW : PORT_CANVAS_WIDTH;
-    sFrameH = menu ? sMenuH : PORT_CANVAS_HEIGHT;
+    sGbaScreen = GbaScreenShown();
+    sFrameW = sGbaScreen ? PORT_SCREEN_WIDTH : menu ? sMenuW : PORT_CANVAS_WIDTH;
+    sFrameH = sGbaScreen ? PORT_SCREEN_HEIGHT : menu ? sMenuH : PORT_CANVAS_HEIGHT;
     width = PortCanvasWidth();
     height = PortCanvasHeight();
     sCanvas = canvas;
@@ -1230,7 +1354,7 @@ void PortRenderBegin(uint32_t *canvas)
         sWindowX = sWindowY = 0;
         return;
     }
-    if (!sTableMode && (sLayout = PortScreenLayout()) != NULL)
+    if (!sTableMode && !sGbaScreen && (sLayout = PortScreenLayout()) != NULL)
     {
         LayoutBegin(canvas);
         return;
@@ -1300,22 +1424,40 @@ void PortRenderBegin(uint32_t *canvas)
         return;
     }
 
-    memset(sBoard, 0, sizeof(sBoard));
+    // Only the rows that will be shown: with the window views (view.c),
+    // the window and the GBA screen's spot (a few rows round them); all of
+    // them with the whole table, the 3D view, and a table's first frame.
+    // (On a handheld's CPU, drawing all 448 rows each frame is most of the
+    // frame's time.)
+    sRowFrom = 0, sRowTo = PORT_TABLE_HEIGHT;
+    if (PortFollowActive() && PortViewMode() != PORT_VIEW_3D && wasTable)
+    {
+        int top = PortFollowTop(), bottom = top + PortFollowHeight();
+        if (sBoardY < top)
+            top = sBoardY;
+        if (sBoardY + PORT_SCREEN_HEIGHT > bottom)
+            bottom = sBoardY + PORT_SCREEN_HEIGHT;
+        sRowFrom = top - 2 < 0 ? 0 : top - 2;
+        sRowTo = bottom + 2 > PORT_TABLE_HEIGHT ? PORT_TABLE_HEIGHT : bottom + 2;
+    }
+    memset(sBoard[0][sRowFrom], 0, (sRowTo - sRowFrom) * sizeof(sBoard[0][0]));
+    memset(sBoard[1][sRowFrom], 0, (sRowTo - sRowFrom) * sizeof(sBoard[0][0]));
+    memset(sBoard[2][sRowFrom], 0, (sRowTo - sRowFrom) * sizeof(sBoard[0][0]));
     for (bg = 1; bg < 4; bg++)
     {
         if (!(regs.dispcnt & (DISPCNT_BG0_ON << bg)))
             continue;
-        for (y = 0; y < PORT_TABLE_HEIGHT; y++)
+        for (y = sRowFrom; y < sRowTo; y++)
             RenderTextBg(bg, y, 0, 0, PORT_TABLE_WIDTH, TRUE, sBoard[bg - 1][y]);
     }
-    memset(sTableSprites, 0, sizeof(sTableSprites));
-    memset(sOverlay, 0, sizeof(sOverlay));
+    memset(sTableSprites[sRowFrom], 0, (sRowTo - sRowFrom) * sizeof(sTableSprites[0]));
+    memset(sOverlay[sRowFrom], 0, (sRowTo - sRowFrom) * sizeof(sOverlay[0]));
     memset(sHud, 0, sizeof(sHud));
     memset(sHudRightFrom, -1, sizeof(sHudRightFrom));
     memset(sHudTimerFrom, -1, sizeof(sHudTimerFrom));
     if (regs.dispcnt & DISPCNT_OBJ_ON)
     {
-        for (y = 0; y < PORT_TABLE_HEIGHT; y++)
+        for (y = sRowFrom; y < sRowTo; y++)
             RenderSprites(PORT_SPRITE_TABLE, y, PORT_TABLE_WIDTH, sTableSprites[y], FALSE);
     }
 
@@ -1323,7 +1465,15 @@ void PortRenderBegin(uint32_t *canvas)
     // sprites. The screen part gets drawn over this line by line in
     // PortRenderScanline.
     px[LAYER_BG0] = &sClear;
-    for (y = 0; y < height; y++)
+    FillArgbTable();
+    if (PORT_TABLE_X == 0 && width == PORT_TABLE_WIDTH)
+    {
+        for (y = PORT_TABLE_Y + sRowFrom; y < PORT_TABLE_Y + sRowTo && y < height; y++)
+            CompositeTableRow(y - PORT_TABLE_Y, &canvas[y * width], &regs);
+        KeepTable(&regs);
+        return;
+    }
+    for (y = PORT_TABLE_Y + sRowFrom; y < PORT_TABLE_Y + sRowTo && y < height; y++)
     {
         int ty = y - PORT_TABLE_Y;
         for (x = 0; x < width; x++)
@@ -1473,7 +1623,7 @@ static void KeepTable(const struct BlendRegs *regs)
 
     if ((regs->effect == 2 || regs->effect == 3) && regs->evy != 0)
         return;
-    for (y = 0; y < PORT_TABLE_HEIGHT; y++)
+    for (y = sRowFrom; y < sRowTo; y++)  // (the rows drawn: the others keep their last picture)
         memcpy(&sLastTable[y * PORT_TABLE_WIDTH], &sCanvas[(PORT_TABLE_Y + y) * PORT_CANVAS_WIDTH + PORT_TABLE_X],
                PORT_TABLE_WIDTH * 4);
     sLastTableField = gMain.selectedField;
@@ -1732,6 +1882,23 @@ void PortRenderScanline(int line)
         }
     }
 
+    // A line where the GBA screen has nothing (no BG0, no screen sprite) and
+    // the blend registers are those the table was drawn with is already on
+    // the canvas exactly so (PortRenderBegin): nothing to do.
+    if (by >= sRowFrom && by < sRowTo && regs.dispcnt == sTableRegs.dispcnt && regs.bldcnt == sTableRegs.bldcnt
+        && regs.eva == sTableRegs.eva && regs.evb == sTableRegs.evb && regs.evy == sTableRegs.evy
+        && regs.backdrop == sTableRegs.backdrop)
+    {
+        for (x = 0; x < PORT_TABLE_WIDTH; x++)
+            if (layers[0][x].opaque || layers[1][x].opaque)
+                break;
+        if (x == PORT_TABLE_WIDTH)
+        {
+            if (line == PORT_SCREEN_HEIGHT - 1)
+                DrawHud();
+            return;
+        }
+    }
     for (x = 0; x < PORT_TABLE_WIDTH; x++)
     {
         int cx = PORT_TABLE_X + x, bx = x;

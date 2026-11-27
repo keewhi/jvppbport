@@ -434,8 +434,11 @@ static void InitWindow(void)
     {
         // The 3D view (view3d.c) draws with SDL's GL renderer, smoothed
         // with multisampling. (Any other renderer: the flat window view.)
-        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
-        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
+        if (PortViewMode() == PORT_VIEW_3D)  // (costly on a handheld's GPU: only for 3D)
+        {
+            SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
+            SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
+        }
 #ifdef _WIN32
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
 #else
@@ -850,7 +853,7 @@ static void DrawGlow(int width, int height)
     const uint32_t *pixels;
     int w, h;
 
-    if (!(pixels = PortStyleGlow(&w, &h)) || w != width || h != height || PortTate())
+    if (!(pixels = PortStyleGlow(&w, &h)) || w != width / 2 || h != height / 2 || PortTate())
         return;
     if (!glow || glowW != w || glowH != h)
     {
@@ -1042,9 +1045,31 @@ static int InterruptEnabled(u16 flag)
     return (IO16(REG_OFFSET_IME) & 1) && (IO16(REG_OFFSET_IE) & flag);
 }
 
+// Frame timing (JVPPBPORT_PROFILE=1, or [Debug] Profile=1 in the ini):
+// every 300 frames the log gets the average milliseconds per frame spent
+// running the game, drawing the GBA picture, styling and showing it.
+static int sProfile = -1;
+static Uint64 sProfLast, sProfGame, sProfDraw, sProfShow;
+static int sProfFrames;
+
+static double Ms(Uint64 ticks)
+{
+    return ticks * 1000.0 / SDL_GetPerformanceFrequency();
+}
+
 void PortVBlankIntrWait(void)
 {
     int line;
+    Uint64 t0 = 0, t1 = 0, t2 = 0;
+
+    if (sProfile < 0)
+        sProfile = getenv("JVPPBPORT_PROFILE") != NULL || PortSettingGetInt("Debug", "Profile", 0);
+    if (sProfile)
+    {
+        t0 = SDL_GetPerformanceCounter();
+        if (sProfLast)
+            sProfGame += t0 - sProfLast;  // the game's own work since the last frame was shown
+    }
 
     // Draw the visible lines. The game's VCount handler changes registers
     // partway down the screen (shop panel, cutscene bars), so it runs at its
@@ -1070,6 +1095,8 @@ void PortVBlankIntrWait(void)
     PortDrawTexts(sFrame);
     PortConfirmFrame();
     PortConfirmDraw(sFrame);
+    if (sProfile)
+        t1 = SDL_GetPerformanceCounter();
     {
         // The window onto the table (view.c), or the whole canvas; a
         // Ruby/Sapphire table in the flat views gets the picture style
@@ -1082,7 +1109,7 @@ void PortVBlankIntrWait(void)
             pixels = sFrame + PortFollowTop() * w, h = PortFollowHeight(), top = PortFollowTop();
         PortStyleNoGlow();
         if (PortTableModeFrame() && PortCanvasWidth() == PORT_TABLE_WIDTH)
-            PortStyleTrack(sFrame);
+            PortStyleTrack(sFrame, top, h);
         if (PortTableModeFrame() && PortStyle() != PORT_STYLE_CLASSIC && w == PORT_TABLE_WIDTH
             && h <= PORT_TABLE_HEIGHT && PortViewMode() != PORT_VIEW_3D)
         {
@@ -1091,6 +1118,17 @@ void PortVBlankIntrWait(void)
             pixels = styled;
         }
         PortPresent(pixels, w, h);
+    }
+    if (sProfile)
+    {
+        t2 = SDL_GetPerformanceCounter();
+        sProfDraw += t1 - t0, sProfShow += t2 - t1;
+        if (++sProfFrames == 300)
+        {
+            fprintf(stderr, "JVPPBPort: ms per frame: game %.2f, draw %.2f, style+show %.2f (%s)\n", Ms(sProfGame) / 300,
+                    Ms(sProfDraw) / 300, Ms(sProfShow) / 300, PortTableModeFrame() ? "table" : "menu");
+            sProfFrames = 0, sProfGame = sProfDraw = sProfShow = 0;
+        }
     }
 
     sFrameCount++;
@@ -1114,6 +1152,8 @@ void PortVBlankIntrWait(void)
     HandleEvents();
     if (!sFast)
         WaitForNextFrame();
+    if (sProfile)
+        sProfLast = SDL_GetPerformanceCounter();
 
     PortAudioFrame();
 

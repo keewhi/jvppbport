@@ -3707,7 +3707,7 @@ int PortFollowHeight(void);
 enum { PORT_STYLE_CLASSIC, PORT_STYLE_LIT, PORT_STYLE_NEON };
 int PortStyle(void);
 void PortSetStyle(int style);
-void PortStyleTrack(const uint32_t *table);
+void PortStyleTrack(const uint32_t *table, int top, int h);
 void PortStyleApply(uint32_t *pixels, int w, int h, int top);
 const uint32_t *PortStyleGlow(int *w, int *h);
 void PortStyleNoGlow(void);

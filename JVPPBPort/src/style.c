@@ -199,9 +199,10 @@ static inline int Bright(uint32_t c)
     return r > g ? (r > b ? r : b) : (g > b ? g : b);
 }
 
-// Each table frame, with the whole table's picture (the canvas, before the
-// window is taken from it): keeps the darkest brightness of each pixel.
-void PortStyleTrack(const uint32_t *table)
+// Each table frame, with the table's picture (the canvas, before the window
+// is taken from it) and the rows shown (top, h): keeps the darkest
+// brightness of each pixel there.
+void PortStyleTrack(const uint32_t *table, int top, int h)
 {
     static u8 sprites[TH * TW];
     const u8 *overlay = PortOverlayMask();
@@ -214,8 +215,8 @@ void PortStyleTrack(const uint32_t *table)
         memset(sRest, 0xFF, sizeof(sRest));
         sRestField = gMain.selectedField;
     }
-    PortTableSpriteMaskRows(0, TH, sprites);
-    for (i = 0; i < TH * TW; i++)
+    PortTableSpriteMaskRows(top, h, sprites + top * TW);
+    for (i = top * TW; i < (top + h) * TW; i++)
     {
         int v;
         if (sprites[i] || overlay[i])
@@ -226,146 +227,287 @@ void PortStyleTrack(const uint32_t *table)
     }
 }
 
-// How lit board pixel (x, y) of color c is: 0 at rest, up to 1.
-static float Emissive(uint32_t c, int x, int y)
+
+// The glow is gathered in a box that grows to take in each glowing cell;
+// cells newly inside it are cleared first (so the buffer never needs a
+// full clear), the box kept a blur's reach wider than what glows.
+#define GLOW_R 3
+static float sHalf[3][(TH / 2) * (TW / 2)];
+
+static void GlowBox(int *x0, int *x1, int *y0, int *y1, int hx, int hy, int gw)
 {
-    int d = Bright(c) - sRest[y][x];
-    return d <= 12 ? 0 : d >= 60 ? 1 : (d - 12) / 48.0f;
+    int nx0 = *x1 < *x0 ? hx - GLOW_R - 1 : (hx - GLOW_R - 1 < *x0 ? hx - GLOW_R - 1 : *x0);
+    int nx1 = *x1 < *x0 ? hx + GLOW_R + 1 : (hx + GLOW_R + 1 > *x1 ? hx + GLOW_R + 1 : *x1);
+    int ny0 = *y1 < *y0 ? hy - GLOW_R - 1 : (hy - GLOW_R - 1 < *y0 ? hy - GLOW_R - 1 : *y0);
+    int ny1 = *y1 < *y0 ? hy + GLOW_R + 1 : (hy + GLOW_R + 1 > *y1 ? hy + GLOW_R + 1 : *y1);
+    int x, y, c;
+
+    if (nx0 < 0) nx0 = 0;
+    if (ny0 < 0) ny0 = 0;
+    if (nx1 > gw - 1) nx1 = gw - 1;
+    if (ny1 > TH / 2 - 1) ny1 = TH / 2 - 1;
+    for (y = ny0; y <= ny1; y++)
+        for (x = nx0; x <= nx1; x++)
+            if (*x1 < *x0 || x < *x0 || x > *x1 || y < *y0 || y > *y1)
+                for (c = 0; c < 3; c++)
+                    sHalf[c][y * gw + x] = 0;
+    *x0 = nx0, *x1 = nx1, *y0 = ny0, *y1 = ny1;
+}
+
+// The ball's light by squared distance / 4, x 256 (NEON).
+#define BALL_LUT 1522  // 9 * BALL_LIGHT_R^2 / 4 + 1
+static u16 sBallLut[BALL_LUT];
+
+static void FillBallLut(void)
+{
+    int k;
+
+    if (sBallLut[0])
+        return;
+    for (k = 0; k < BALL_LUT; k++)
+        sBallLut[k] = (u16)(256 * BALL_LIGHT * expf(-(k * 4.0f) / (2 * BALL_LIGHT_R * BALL_LIGHT_R)) + 0.5f);
 }
 
 // Styles the window's pixels: `pixels` (w x h, 0xAARRGGBB) are board rows
 // top..top+h-1 of a table frame (changed in place). Afterwards PortStyleGlow
-// has the glow to add, if any.
+// has the glow to add, if any. Most pixels need only a multiply, done in
+// whole numbers; lights, tubes and the ball's surroundings get the rest.
 void PortStyleApply(uint32_t *pixels, int w, int h, int top)
 {
     static u8 sprites[TH * TW];
-    static float glowR[TH * TW], glowG[TH * TW], glowB[TH * TW], tmp[TH * TW];
+    static float tmp2[(TH / 2) * (TW / 2)];
+    float (*half)[(TH / 2) * (TW / 2)] = sHalf;
+    static u16 light8[TH][TW];  // sLight * 256
+    static u8 edge8[TH][TW];    // sEdge * 255
+    static int light8Field = -1;
     const u8 *overlay = PortOverlayMask() + top * TW;
-    int style = PortStyle(), x, y, i, ballOn;
+    int style = PortStyle(), x, y, i, ballOn, neon = style == PORT_STYLE_NEON;
     int fade = PortTableFade();
     float fadeKeep = 1 - (fade < 0 ? -fade : fade) / 16.0f;
     float bx = gCurrentPinballGame->ball->positionQ0.x, by = gCurrentPinballGame->ball->positionQ0.y - top;
-    float glowScale = style == PORT_STYLE_NEON ? GLOW_NEON : GLOW_LIT;
+    float glowScale = neon ? GLOW_NEON : GLOW_LIT;
+    int bx0, bx1, by0, by1;  // the box round the ball where its light or shadow reaches
+    int gx0 = TW, gx1 = -1, gy0 = TH, gy1 = -1;  // the box of what glows (half size)
 
     sGlowOn = FALSE;
     if (style == PORT_STYLE_CLASSIC || w != TW || h > TH)
         return;
     if (sLightField != gMain.selectedField)
         BuildLight();
+    if (light8Field != sLightField)
+    {
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                light8[y][x] = (u16)(sLight[y][x] * 256 + 0.5f), edge8[y][x] = (u8)(sEdge[y][x] * 255 + 0.5f);
+        light8Field = sLightField;
+    }
     PortTableSpriteMaskRows(top, h, sprites);
+    FillBallLut();
     // the ball is drawn (some sprite pixel at its middle) and in the window
     ballOn = by >= 0 && by < h && bx >= 0 && bx < w && sprites[(int)by * TW + (int)bx];
-
+    {
+        int reach = neon ? (int)(3 * BALL_LIGHT_R) : 9;
+        bx0 = ballOn ? (int)bx - reach : 1, bx1 = ballOn ? (int)bx + reach : 0;
+        by0 = ballOn ? (int)by - reach : 1, by1 = ballOn ? (int)by + reach : 0;
+    }
     for (y = 0; y < h; y++)
+    {
+        const u16 *lrow = light8[top + y];
+        const u8 *erow = edge8[top + y], *rest = sRest[top + y];
+        int nearBallRow = y >= by0 && y <= by1;
         for (x = 0; x < w; x++)
         {
             uint32_t c;
-            float r, g, b, l, e = 0;
+            int r, g, b, mx, d, e8, l, tube8, lit8;
             i = y * w + x;
-            glowR[i] = glowG[i] = glowB[i] = 0;
             if (overlay[i])
                 continue;  // score row, banners, pause: as they are
             c = pixels[i];
             r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
-            l = sprites[i] ? 1.0f : sLight[top + y][x];
-            if (ballOn && !sprites[i])
+            mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            // how lit (a light brighter than its own rest): 0-255
+            d = mx - rest[x];
+            e8 = d <= 12 ? 0 : d >= 60 ? 255 : (d - 12) * 255 / 48;
+            l = sprites[i] ? 256 : lrow[x];
+            tube8 = neon && !sprites[i] ? erow[x] * 242 / 255 : 0;  // NEON_TUBE 0.95
+            lit8 = e8 > tube8 ? e8 : tube8;
+            if (!nearBallRow || x < bx0 || x > bx1)
             {
-                // the ball's soft shadow, cast down and right (the light is top left)
-                float dx = x - (bx + 2.0f), dy = y - (by + 3.0f), d2 = (dx * dx + dy * dy) / (5.5f * 5.5f);
-                if (d2 < 1)
-                    l *= 1 - BALL_SHADOW * (1 - d2) * (1 - d2);
-            }
-            if (style == PORT_STYLE_NEON)
-            {
-                float ballL = 0, tube = sprites[i] ? 0 : sEdge[top + y][x], lit, lum;
-                e = Emissive(c, x, top + y);
-                if (ballOn)
+                if (!neon)
                 {
-                    float dx = x - bx, dy = y - by, d2 = dx * dx + dy * dy;
-                    if (d2 < 9 * BALL_LIGHT_R * BALL_LIGHT_R)  // (negligible beyond)
-                        ballL = BALL_LIGHT * expf(-d2 / (2 * BALL_LIGHT_R * BALL_LIGHT_R));
+                    if (!lit8)
+                    {
+                        // LIT, the usual pixel: one multiply
+                        r = r * l >> 8, g = g * l >> 8, b = b * l >> 8;
+                        pixels[i] = (c & 0xFF000000) | ((r > 255 ? 255 : r) << 16) | ((g > 255 ? 255 : g) << 8) | (b > 255 ? 255 : b);
+                        continue;
+                    }
                 }
-                // dark and cool; the ball lights its surroundings; lights and
-                // tubes shine in stronger colors
-                l *= (sprites[i] ? NEON_SPRITES : NEON_AMBIENT) + ballL;
-                lit = e > tube * NEON_TUBE ? e : tube * NEON_TUBE;
-                lum = (r + g + b) / 3;
-                if (lit > 0)
+                else if (!lit8)
                 {
-                    float k = 1 + (NEON_SATURATE - 1) * lit;
-                    r = lum + (r - lum) * k, g = lum + (g - lum) * k, b = lum + (b - lum) * k;
+                    // NEON, the usual pixel: dark and cool
+                    l = l * (sprites[i] ? 200 : 77) >> 8;  // NEON_SPRITES, NEON_AMBIENT
+                    r = r * l * 220 >> 16, g = g * l * 236 >> 16, b = b * l * 292 >> 16;
+                    pixels[i] = (c & 0xFF000000) | ((r > 255 ? 255 : r) << 16) | ((g > 255 ? 255 : g) << 8) | (b > 255 ? 255 : b);
+                    continue;
                 }
-                l = l * (1 - lit) + lit * 1.1f;
-                r *= l * 0.86f, g *= l * 0.92f, b *= l * 1.14f;
-                if (ballL > 0)  // the ball's light is a little warm
-                    r += ballL * 14, g += ballL * 8;
-                e = lit;  // what glows
             }
-            else
+            else if (neon && !lit8)
             {
-                e = Emissive(c, x, top + y);
-                r *= l, g *= l, b *= l;
+                // NEON near the ball, not a light: its light from a table, in whole numbers
+                int dx = x - (int)bx, dy = y - (int)by, d2 = dx * dx + dy * dy, ball = 0;
+                if (d2 < BALL_LUT * 4)
+                    ball = sBallLut[d2 >> 2];
+                if (!sprites[i] && (dx - 2) * (dx - 2) + (dy - 3) * (dy - 3) < 31)
+                    goto slow;  // under the ball's shadow
+                l = l * ((sprites[i] ? 200 : 77) + ball) >> 8;
+                r = (r * l * 220 >> 16) + (ball * 14 >> 8), g = (g * l * 236 >> 16) + (ball * 8 >> 8), b = b * l * 292 >> 16;
+                pixels[i] = (c & 0xFF000000) | ((r > 255 ? 255 : r) << 16) | ((g > 255 ? 255 : g) << 8) | (b > 255 ? 255 : b);
+                continue;
             }
-            pixels[i] = (c & 0xFF000000) | (Clamp255(r) << 16) | (Clamp255(g) << 8) | Clamp255(b);
-            if (e > 0)
+            if (lit8 && !(nearBallRow && x >= bx0 - 0 && x <= bx1 && ballOn
+                          && (x - (int)bx - 2) * (x - (int)bx - 2) + (y - (int)by - 3) * (y - (int)by - 3) < 31))
             {
-                glowR[i] = r * e, glowG[i] = g * e, glowB[i] = b * e;
-                sGlowOn = TRUE;
+                // a light or a tube, in whole numbers
+                int lum = (r + g + b) / 3, lm, ball = 0;
+                if (neon)
+                {
+                    int k = 256 + (179 * lit8 >> 8);  // NEON_SATURATE 1.7
+                    if (nearBallRow && x >= bx0 && x <= bx1)
+                    {
+                        int dx = x - (int)bx, dy = y - (int)by, d2 = dx * dx + dy * dy;
+                        if (d2 < BALL_LUT * 4)
+                            ball = sBallLut[d2 >> 2];
+                    }
+                    r = lum + ((r - lum) * k >> 8), g = lum + ((g - lum) * k >> 8), b = lum + ((b - lum) * k >> 8);
+                    if (r < 0) r = 0;
+                    if (g < 0) g = 0;
+                    if (b < 0) b = 0;
+                    lm = l * ((sprites[i] ? 200 : 77) + ball) >> 8;
+                    lm = (lm * (255 - lit8) + 282 * lit8) / 255;  // lit: 1.1
+                    r = (r * lm * 220 >> 16) + (ball * 14 >> 8), g = (g * lm * 236 >> 16) + (ball * 8 >> 8), b = b * lm * 292 >> 16;
+                }
+                else
+                    r = r * l >> 8, g = g * l >> 8, b = b * l >> 8;
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (b > 255) b = 255;
+                pixels[i] = (c & 0xFF000000) | (r << 16) | (g << 8) | b;
+                if (y < (h & ~1) && x < (w & ~1))
+                {
+                    int hx = x >> 1, hy = y >> 1, hi = hy * (w >> 1) + hx;
+                    float e = lit8 * (0.25f / 255);
+                    if (!sGlowOn || hx < gx0 || hx > gx1 || hy < gy0 || hy > gy1)
+                        GlowBox(&gx0, &gx1, &gy0, &gy1, hx, hy, w >> 1);
+                    half[0][hi] += r * e, half[1][hi] += g * e, half[2][hi] += b * e;
+                    sGlowOn = TRUE;
+                }
+                continue;
+            }
+        slow:
+            // the rest: lights, tubes, near the ball
+            {
+                float fr = r, fg = g, fb = b, fl = l / 256.0f, e = lit8 / 255.0f;
+                if (ballOn && !sprites[i])
+                {
+                    // the ball's soft shadow, cast down and right (the light is top left)
+                    float dx = x - (bx + 2.0f), dy = y - (by + 3.0f), d2 = (dx * dx + dy * dy) / (5.5f * 5.5f);
+                    if (d2 < 1)
+                        fl *= 1 - BALL_SHADOW * (1 - d2) * (1 - d2);
+                }
+                if (neon)
+                {
+                    float ballL = 0, lum;
+                    if (ballOn)
+                    {
+                        float dx = x - bx, dy = y - by, d2 = dx * dx + dy * dy;
+                        if (d2 < 9 * BALL_LIGHT_R * BALL_LIGHT_R)
+                            ballL = BALL_LIGHT * expf(-d2 / (2 * BALL_LIGHT_R * BALL_LIGHT_R));
+                    }
+                    fl *= (sprites[i] ? NEON_SPRITES : NEON_AMBIENT) + ballL;
+                    lum = (fr + fg + fb) / 3;
+                    if (e > 0)
+                    {
+                        float k = 1 + (NEON_SATURATE - 1) * e;
+                        fr = lum + (fr - lum) * k, fg = lum + (fg - lum) * k, fb = lum + (fb - lum) * k;
+                    }
+                    fl = fl * (1 - e) + e * 1.1f;
+                    fr *= fl * 0.86f, fg *= fl * 0.92f, fb *= fl * 1.14f;
+                    if (ballL > 0)  // the ball's light is a little warm
+                        fr += ballL * 14, fg += ballL * 8;
+                }
+                else
+                    fr *= fl, fg *= fl, fb *= fl;
+                pixels[i] = (c & 0xFF000000) | (Clamp255(fr) << 16) | (Clamp255(fg) << 8) | Clamp255(fb);
+                if (e > 0 && y < (h & ~1) && x < (w & ~1))
+                {
+                    // the glow, at half size (it's soft anyway; the GPU scales it up smoothly)
+                    int hx = x >> 1, hy = y >> 1, hi = hy * (w >> 1) + hx;
+                    if (!sGlowOn || hx < gx0 || hx > gx1 || hy < gy0 || hy > gy1)
+                        GlowBox(&gx0, &gx1, &gy0, &gy1, hx, hy, w >> 1);
+                    half[0][hi] += fr * e * 0.25f, half[1][hi] += fg * e * 0.25f, half[2][hi] += fb * e * 0.25f;
+                    sGlowOn = TRUE;
+                }
             }
         }
-    if (ballOn && style == PORT_STYLE_NEON)
+    }
+    if (ballOn && neon)
     {
         // the ball glows a little itself
         int cx = (int)bx, cy = (int)by;
         for (y = cy - 4; y <= cy + 4; y++)
             for (x = cx - 4; x <= cx + 4; x++)
-                if (x >= 0 && y >= 0 && x < w && y < h && sprites[y * w + x])
-                    glowR[y * w + x] += 26, glowG[y * w + x] += 34, glowB[y * w + x] += 44, sGlowOn = TRUE;
+                if (x >= 0 && y >= 0 && x < (w & ~1) && y < (h & ~1) && sprites[y * w + x])
+                {
+                    int hx = x >> 1, hy = y >> 1, hi = hy * (w >> 1) + hx;
+                    if (!sGlowOn || hx < gx0 || hx > gx1 || hy < gy0 || hy > gy1)
+                        GlowBox(&gx0, &gx1, &gy0, &gy1, hx, hy, w >> 1);
+                    half[0][hi] += 6.5f, half[1][hi] += 8.5f, half[2][hi] += 11, sGlowOn = TRUE;
+                }
     }
     if (!sGlowOn)
         return;
-    // soften the glow: two box blurs, each a pass across and a pass down
-    for (int pass = 0; pass < 2; pass++)
+    // The half-size glow softened (one box blur, over the glowing box only)
+    // and made a picture; outside the box it is black.
     {
-        float *ch[3] = {glowR, glowG, glowB};
-        for (int k = 0; k < 3; k++)
+        int gw = w / 2, gh = h / 2, r = GLOW_R;
+        float k = glowScale * fadeKeep * 1.6f / ((2 * r + 1) * (2 * r + 1));
+        if (gy1 > gh - 1)
+            gy1 = gh - 1;
+        memset(sGlow, 0, gw * gh * sizeof(sGlow[0]));
+        for (int c = 0; c < 3; c++)
         {
-            float *a = ch[k];
-            const int r = 3;
-            for (y = 0; y < h; y++)
+            float *a = half[c];
+            for (y = gy0; y <= gy1; y++)
             {
                 float sum = 0;
-                for (x = -r; x <= r; x++)
-                    sum += a[y * w + (x < 0 ? 0 : x >= w ? w - 1 : x)];
-                for (x = 0; x < w; x++)
+                for (x = gx0 - r; x <= gx0 + r; x++)
+                    sum += x >= gx0 && x <= gx1 ? a[y * gw + x] : 0;
+                for (x = gx0; x <= gx1; x++)
                 {
-                    tmp[y * w + x] = sum / (2 * r + 1);
-                    sum += a[y * w + (x + r + 1 >= w ? w - 1 : x + r + 1)] - a[y * w + (x - r < 0 ? 0 : x - r)];
+                    tmp2[y * gw + x] = sum;
+                    sum += (x + r + 1 <= gx1 ? a[y * gw + x + r + 1] : 0) - (x - r >= gx0 ? a[y * gw + x - r] : 0);
                 }
             }
-            for (x = 0; x < w; x++)
+            for (x = gx0; x <= gx1; x++)
             {
                 float sum = 0;
-                for (y = -r; y <= r; y++)
-                    sum += tmp[(y < 0 ? 0 : y >= h ? h - 1 : y) * w + x];
-                for (y = 0; y < h; y++)
+                for (y = gy0 - r; y <= gy0 + r; y++)
+                    sum += y >= gy0 && y <= gy1 ? tmp2[y * gw + x] : 0;
+                for (y = gy0; y <= gy1; y++)
                 {
-                    a[y * w + x] = sum / (2 * r + 1);
-                    sum += tmp[(y + r + 1 >= h ? h - 1 : y + r + 1) * w + x] - tmp[(y - r < 0 ? 0 : y - r) * w + x];
+                    int v = Clamp255(sum * k), shift = 16 - 8 * c;
+                    sGlow[y * gw + x] |= 0xFF000000u | ((uint32_t)v << shift);
+                    sum += (y + r + 1 <= gy1 ? tmp2[(y + r + 1) * gw + x] : 0) - (y - r >= gy0 ? tmp2[(y - r) * gw + x] : 0);
                 }
             }
         }
+        sGlowW = gw, sGlowH = gh;
     }
-    for (i = 0; i < w * h; i++)
-    {
-        float k = glowScale * fadeKeep * 1.6f;
-        sGlow[i] = 0xFF000000u | (Clamp255(glowR[i] * k) << 16) | (Clamp255(glowG[i] * k) << 8) | Clamp255(glowB[i] * k);
-    }
-    sGlowW = w, sGlowH = h;
 }
 
-// The glow of the last styled frame (to be added on top, smoothly scaled),
-// or NULL.
+// The glow of the last styled frame (to be added on top, smoothly scaled;
+// half the picture's size), or NULL.
 const uint32_t *PortStyleGlow(int *w, int *h)
 {
     if (!sGlowOn)

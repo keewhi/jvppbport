@@ -1090,6 +1090,11 @@ int PortBonusFull(void)
         const char *s = PortSettingGet("Display", "BonusStage");
 
         sBonusFull = !(s && (s[0] == 'O' || s[0] == 'o'));
+#ifdef PORT_HANDHELD
+        // handhelds: the GBA's own view of the stage, at 4x (ppu.c GbaScreenShown)
+        if (!s)
+            sBonusFull = FALSE;
+#endif
     }
     return sBonusFull;
 }

@@ -44,6 +44,19 @@ View=Follow
 Style=Lit
 ```
 
+## Speed check
+
+To see how much of each frame the game needs on your device, add this to
+`conf/jvppbport.ini` and look in `log.txt` after a minute of play:
+
+```ini
+[Debug]
+Profile=1
+```
+
+It writes a line every 300 frames: milliseconds per frame running the game,
+drawing the picture, and styling and showing it (a frame has 16.7 ms).
+
 ## Files
 
 `conf/` holds your save (`jvppbport.sav`, a real GBA save that also works in
