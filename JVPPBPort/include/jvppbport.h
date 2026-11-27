@@ -495,7 +495,29 @@ int PortFollowHeight(void);
 // ---- 3D view (view3d.c, view3d_maps.c) ----
 int PortTableModeFrame(void);
 void PortTableLayer(int layer, uint32_t *argb, uint8_t *priority);  // layer 0-2: BG1-BG3, 3: table sprites
+void PortTableLayerRgba(int layer, uint32_t *out);
+struct PortSpriteRect
+{
+    int x, y, w, h, priority;
+};
+int PortTableSpriteRects(struct PortSpriteRect *out, int max);
+const uint8_t *PortOverlayMask(void);
+int PortTableFade(void);
+int PortView3dInit(void *renderer);  // TRUE: ready (GL ES 2 or GL 2 renderer)
+void PortView3dDraw(int outW, int outH, float px, float py, float pw, float ph, int dx, int dy,
+                    const uint32_t *overlay, int ow, int oh);
 void PortMapDebugDump(uint32_t frame);
+struct PortTableShape
+{
+    int field;
+    int rampPixels, rampSeeds;
+    float floorH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];      // BG3 (the table's art)
+    float rampH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];       // BG2 (ramps)
+    float capH[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];        // BG1 (rails over the ramps)
+    uint8_t playfield[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
+    uint8_t ramp[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];      // 1 ramp, 2 ramp art beside it
+};
+const struct PortTableShape *PortBuildTableShape(void);
 int PortCollisionAt(int slot, int x, int y, uint16_t *angle);
 
 #endif // GUARD_JVPPBPORT_H

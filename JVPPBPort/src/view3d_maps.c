@@ -56,6 +56,286 @@ int PortCollisionAt(int layer, int x2, int y2, u16 *angle)
     return c->typeData[slot][tile * 64 + (y2 % 8) * 8 + x2 % 8];
 }
 
+// ---- The table's shape ----
+//
+// Heights are in table pixels. The collision maps hold walls as outlines
+// (half-pixel lines) with nothing filled in, so the solid parts are found
+// by what the ball can reach:
+//  - Floor (drawn with BG3, the table's art): the open area the ball can roll
+//    on (layer 0, flood-filled from the ball's spawn spot and the ball) is
+//    at 0. Wall lines and the islands they enclose
+//    are walls; the area outside the outer wall is the table's rim.
+//  - Ramps (BG2, the ramp art, which the ball rolls under on the floor and
+//    over on a ramp): the open area of collision layer 2 under the ramp art,
+//    flood-filled from layer 0's "up a layer" zones. A ramp rises with the
+//    distance the ball travels from where it gets on, levels off, and comes
+//    down again near layer 2's "down a layer" zones.
+//  - BG1 (rails and wall tops drawn over the ramps) sits just on top of what
+//    is under it.
+//  - Sprites (view3d.c) lie on the surface of their layer at their middle:
+//    the GBA's sprite priority says which (the ball is priority 3 on the
+//    floor, 2 on a ramp).
+
+#define WALL_H 4.0f
+#define RIM_H 6.0f
+#define RAMP_H 12.0f
+#define RAMP_RISE 36.0f  // table pixels from a ramp's ends to its full height
+#define RAMP_EDGE 6       // ramp art this close to the lane is part of the ramp
+#define LANE_MAX_W 16     // table pixels: wider open areas aren't ramp lanes
+#define TRIGGER_UP 2     // RUBY_/SAPPHIRE_TRIGGER_CHANGE_LAYER_UP
+#define TRIGGER_DOWN 3
+
+static struct PortTableShape sShape;
+static u8 sMark[TH][TW];
+static s16 sDist[2][TH][TW];
+static int sQueue[TH * TW];
+
+static int Wall0(int x, int y)
+{
+    int dx, dy;
+    for (dy = 0; dy < 2; dy++)
+        for (dx = 0; dx < 2; dx++)
+        {
+            int t = PortCollisionAt(0, x * 2 + dx, y * 2 + dy, NULL);
+            if (t > 0 && (t & 0xF))
+                return TRUE;
+        }
+    return FALSE;
+}
+
+// Trigger number at (x, y) of a layer: the first trigger among the four half-pixels.
+static int TriggerAt(int layer, int x, int y)
+{
+    int dx, dy;
+    for (dy = 0; dy < 2; dy++)
+        for (dx = 0; dx < 2; dx++)
+        {
+            int t = PortCollisionAt(layer, x * 2 + dx, y * 2 + dy, NULL);
+            if (t > 0 && (t >> 4))
+                return t >> 4;
+        }
+    return 0;
+}
+
+// Open on layer 2 (a map exists there and no wall).
+static int Open2(int x, int y)
+{
+    int dx, dy, any = FALSE;
+    for (dy = 0; dy < 2; dy++)
+        for (dx = 0; dx < 2; dx++)
+        {
+            int t = PortCollisionAt(2, x * 2 + dx, y * 2 + dy, NULL);
+            if (t < 0)
+                return FALSE;
+            if (t & 0xF)
+                return FALSE;
+            any = TRUE;
+        }
+    return any;
+}
+
+// Breadth-first distances (4-neighbours) over the pixels where ok[y][x],
+// from the seeds already in the queue (dist 0); others get -1.
+static void Distances(s16 dist[TH][TW], u8 ok[TH][TW], int head, int tail)
+{
+    static const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+    while (head < tail)
+    {
+        int p = sQueue[head++], x = p % TW, y = p / TW, i;
+        for (i = 0; i < 4; i++)
+        {
+            int nx = x + dx[i], ny = y + dy[i];
+            if (nx < 0 || ny < 0 || nx >= TW || ny >= TH || !ok[ny][nx] || dist[ny][nx] >= 0)
+                continue;
+            dist[ny][nx] = dist[y][x] + 1;
+            sQueue[tail++] = ny * TW + nx;
+        }
+    }
+}
+
+static float Smooth(float t)
+{
+    if (t <= 0)
+        return 0;
+    if (t >= 1)
+        return 1;
+    return t * t * (3 - 2 * t);
+}
+
+// Works out the shape of the table now on screen (call on a table frame:
+// it uses the ramp art of this frame's BG2).
+const struct PortTableShape *PortBuildTableShape(void)
+{
+    static uint32_t bg2[TH * TW];
+    static u8 open[TH][TW], ramp2[TH][TW];
+    struct PortTableShape *s = &sShape;
+    int x, y, head, tail;
+    int sx = gBoardConfig.fieldLayout.ballSpawnX, sy = gBoardConfig.fieldLayout.ballSpawnY;
+    int bx = gCurrentPinballGame->ball->positionQ0.x, by = gCurrentPinballGame->ball->positionQ0.y;
+    int hasRamps = gMain.selectedField < FIELD_BONUS_START && PortCollisionAt(2, 0, 0, NULL) >= 0;
+
+    memset(s, 0, sizeof(*s));
+    s->field = gMain.selectedField;
+    PortTableLayer(1, bg2, NULL);
+
+    // Floor: what the ball can reach on layer 0.
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            open[y][x] = !Wall0(x, y);
+    memset(sDist, 0xFF, sizeof(sDist));
+    tail = 0;
+#define SEED(px, py) do { int _x = (px), _y = (py); \
+        if (_x >= 0 && _y >= 0 && _x < TW && _y < TH && open[_y][_x] && sDist[0][_y][_x] < 0) \
+        { sDist[0][_y][_x] = 0; sQueue[tail++] = _y * TW + _x; } } while (0)
+    // From where the ball starts and where it is. (Not from the trigger
+    // zones: some lie inside walled-off spots, like the picture screen's
+    // catch area, which would become pits.)
+    SEED(sx, sy);
+    SEED(bx, by);
+    Distances(sDist[0], open, 0, tail);
+    // The rest: the rim (reached from the picture's edge without crossing
+    // the playfield) or islands and walls.
+    memset(sMark, 0, sizeof(sMark));
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            sMark[y][x] = sDist[0][y][x] < 0;  // not playfield
+    memset(sDist[1], 0xFF, sizeof(sDist[1]));
+    tail = 0;
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+            if ((x == 0 || y == 0 || x == TW - 1 || y == TH - 1) && sMark[y][x] && !Wall0(x, y))
+                sDist[1][y][x] = 0, sQueue[tail++] = y * TW + x;
+    for (y = 0; y < TH; y++)  // the rim doesn't spread through wall lines
+        for (x = 0; x < TW; x++)
+            ramp2[y][x] = sMark[y][x] && !Wall0(x, y);
+    Distances(sDist[1], ramp2, 0, tail);
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+        {
+            s->playfield[y][x] = sDist[0][y][x] >= 0;
+            s->floorH[y][x] = s->playfield[y][x] ? 0 : sDist[1][y][x] >= 0 ? RIM_H : WALL_H;
+        }
+
+    // Ramps.
+    memset(ramp2, 0, sizeof(ramp2));
+    if (hasRamps)
+    {
+        // Where the ramp can be: inside a lane of layer 2 (open, with a wall
+        // close by on both sides along one of four directions). The ramp
+        // art isn't used for this: the GBA draws raised ramps shifted up the
+        // table (a perspective trick), so it doesn't sit on the lane.
+        static u8 wall2[TH][TW];
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                wall2[y][x] = !Open2(x, y) && PortCollisionAt(2, x * 2, y * 2, NULL) >= 0;
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+            {
+                static const int dirs[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+                int d, lane = FALSE;
+                open[y][x] = FALSE;
+                if (wall2[y][x] || !Open2(x, y))
+                    continue;
+                for (d = 0; d < 4 && !lane; d++)
+                {
+                    int hit[2] = {FALSE, FALSE}, side, step;
+                    for (side = 0; side < 2; side++)
+                        for (step = 1; step <= LANE_MAX_W && !hit[side]; step++)
+                        {
+                            int nx = x + dirs[d][0] * step * (side ? -1 : 1), ny = y + dirs[d][1] * step * (side ? -1 : 1);
+                            if (nx < 0 || ny < 0 || nx >= TW || ny >= TH)
+                                break;
+                            hit[side] = wall2[ny][nx];
+                        }
+                    lane = hit[0] && hit[1];
+                }
+                open[y][x] = lane;
+            }
+        memset(sDist, 0xFF, sizeof(sDist));
+        tail = 0;
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                if (open[y][x] && TriggerAt(0, x, y) == TRIGGER_UP)
+                    sDist[0][y][x] = 0, sQueue[tail++] = y * TW + x;
+        s->rampSeeds = tail;
+        Distances(sDist[0], open, 0, tail);
+        tail = 0;
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                if (sDist[0][y][x] >= 0 && TriggerAt(2, x, y) == TRIGGER_DOWN)
+                    sDist[1][y][x] = 0, sQueue[tail++] = y * TW + x;
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                ramp2[y][x] = sDist[0][y][x] >= 0;
+        Distances(sDist[1], ramp2, 0, tail);
+        for (y = 0; y < TH; y++)
+            for (x = 0; x < TW; x++)
+                if (ramp2[y][x])
+                {
+                    float up = Smooth(sDist[0][y][x] / RAMP_RISE);
+                    float down = sDist[1][y][x] >= 0 ? Smooth(sDist[1][y][x] / RAMP_RISE) : 1;
+                    float h = RAMP_H * up * down;
+                    // never below the floor it starts from or crosses
+                    if (h < s->floorH[y][x] + 1)
+                        h = s->floorH[y][x] + 1;
+                    s->rampH[y][x] = h;
+                    s->ramp[y][x] = 1;
+                    s->rampPixels++;
+                }
+    }
+    // Ramp art outside the ramp's collision area (its edges and rails, up to
+    // RAMP_EDGE away): the height of the nearest ramp pixel. Other BG2
+    // pixels (the picture screen's frames and such) lie just on the floor.
+    memset(sDist[0], 0xFF, sizeof(sDist[0]));
+    tail = 0;
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+        {
+            open[y][x] = (bg2[y * TW + x] >> 24) != 0 || s->ramp[y][x];
+            if (s->ramp[y][x])
+                sDist[0][y][x] = 0, sQueue[tail++] = y * TW + x;
+        }
+    head = 0;
+    {
+        static const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+        while (head < tail)
+        {
+            int p = sQueue[head++], px = p % TW, py = p / TW, i;
+            for (i = 0; i < 4; i++)
+            {
+                int nx = px + dx[i], ny = py + dy[i];
+                if (nx < 0 || ny < 0 || nx >= TW || ny >= TH || !open[ny][nx] || sDist[0][ny][nx] >= 0
+                    || sDist[0][py][px] >= RAMP_EDGE)
+                    continue;
+                sDist[0][ny][nx] = sDist[0][py][px] + 1;
+                s->rampH[ny][nx] = s->rampH[py][px];
+                s->ramp[ny][nx] = 2;  // edge of a ramp
+                sQueue[tail++] = ny * TW + nx;
+            }
+        }
+    }
+    for (y = 0; y < TH; y++)
+        for (x = 0; x < TW; x++)
+        {
+            if (!s->ramp[y][x])
+                s->rampH[y][x] = s->floorH[y][x] + 0.25f;
+            // BG1: just on top of the floor or the ramp under it.
+            s->capH[y][x] = (s->ramp[y][x] && s->rampH[y][x] > s->floorH[y][x] ? s->rampH[y][x] : s->floorH[y][x]) + 0.5f;
+        }
+
+    fprintf(stderr, "JVPPBPort: 3D shape for field %d: %d ramp pixels from %d entry pixels\n", s->field, s->rampPixels,
+            s->rampSeeds);
+    return s;
+}
+
+static uint32_t HeightColor(float h, int playfield)
+{
+    int v = (int)(h * 255 / RAMP_H);
+    if (v > 255) v = 255;
+    if (v < 0) v = 0;
+    return 0xFF000000 | (v << 16) | (v << 8) | (playfield ? 0x40 : v);
+}
+
 void PortMapDebugDump(u32 frame)
 {
     static long at = -2;
@@ -112,6 +392,37 @@ void PortMapDebugDump(u32 frame)
             if (trig[i])
                 fprintf(stderr, " %d(%d px)", i, trig[i]);
         fprintf(stderr, "\n");
+    }
+    {
+        static uint32_t img[TH * TW];
+        const struct PortTableShape *sh = PortBuildTableShape();
+        for (i = 0; i < TH * TW; i++)
+            img[i] = HeightColor(sh->floorH[i / TW][i % TW], sh->playfield[i / TW][i % TW]);
+        WritePpm("map_floor.ppm", img, TW, TH);
+        for (i = 0; i < TH * TW; i++)
+            img[i] = sh->ramp[i / TW][i % TW] ? HeightColor(sh->rampH[i / TW][i % TW], 0) | (sh->ramp[i / TW][i % TW] == 2 ? 0x00800000 : 0) : 0;
+        WritePpm("map_ramp.ppm", img, TW, TH);
+        // Ramp finding: art grey, layer-2 walls white, layer-0 up zones
+        // green, layer-2 down zones red, ramp blue.
+        {
+            static uint32_t bg2[TH * TW];
+            PortTableLayer(1, bg2, NULL);
+            for (y = 0; y < TH; y++)
+                for (x = 0; x < TW; x++)
+                {
+                    uint32_t c = (bg2[y * TW + x] >> 24) ? 0xFF606060 : 0xFF000000;
+                    if (!Open2(x, y))
+                        c = 0xFFFFFFFF;
+                    if (TriggerAt(2, x, y) == TRIGGER_DOWN)
+                        c = 0xFFFF0000;
+                    if (TriggerAt(0, x, y) == TRIGGER_UP)
+                        c = 0xFF00FF00;
+                    if (sh->ramp[y][x] == 1)
+                        c = (c & 0xFF7F7F7F) | 0xFF0000C0;
+                    img[y * TW + x] = c;
+                }
+            WritePpm("map_rampfind.ppm", img, TW, TH);
+        }
     }
     fprintf(stderr, "JVPPBPort: map dump at frame %u, field %d, ball layer %d\n", frame, gMain.selectedField,
             gCurrentPinballGame->boardLayerDepth);

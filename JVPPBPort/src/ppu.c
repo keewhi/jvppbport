@@ -507,6 +507,9 @@ static int sPopupAtCamera;       // ... and that is where the game's camera is
 // drawn once per frame.
 static struct Pixel sBoard[3][PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
 static struct Pixel sTableSprites[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
+// Board pixels the GBA screen's own parts (score row, banners, panels,
+// pause) were drawn on this frame: the 3D view draws those flat on top.
+static u8 sOverlay[PORT_TABLE_HEIGHT][PORT_TABLE_WIDTH];
 // The HUD's pixels (see TakeHudPixels), by GBA screen line.
 static struct Pixel sHud[PORT_SCREEN_HEIGHT][PORT_SCREEN_WIDTH];
 static struct BlendRegs sHudRegs[PORT_SCREEN_HEIGHT];
@@ -1304,6 +1307,7 @@ void PortRenderBegin(uint32_t *canvas)
             RenderTextBg(bg, y, 0, 0, PORT_TABLE_WIDTH, TRUE, sBoard[bg - 1][y]);
     }
     memset(sTableSprites, 0, sizeof(sTableSprites));
+    memset(sOverlay, 0, sizeof(sOverlay));
     memset(sHud, 0, sizeof(sHud));
     memset(sHudRightFrom, -1, sizeof(sHudRightFrom));
     memset(sHudTimerFrom, -1, sizeof(sHudTimerFrom));
@@ -1358,6 +1362,82 @@ void PortTableLayer(int layer, uint32_t *argb, u8 *priority)
             if (priority)
                 priority[y * PORT_TABLE_WIDTH + x] = p->opaque ? p->priority : 0xFF;
         }
+}
+
+// The table's sprites this frame (3D view: each lies on the surface under
+// it): board rectangle and GBA priority. Returns how many (at most max).
+int PortTableSpriteRects(struct PortSpriteRect *out, int max)
+{
+    int i, n = 0;
+
+    for (i = 0; i < sSpriteCount && n < max; i++)
+    {
+        const struct PortSprite *sprite = &sSprites[i];
+        u16 attr0 = sprite->attr[0], attr1 = sprite->attr[1], attr2 = sprite->attr[2];
+        int affine = (attr0 >> 8) & 1, doubleSize = (attr0 >> 9) & 1, mode = (attr0 >> 10) & 3;
+        int shape = (attr0 >> 14) & 3, sizeIndex = (attr1 >> 14) & 3;
+
+        if (sprite->kind != PORT_SPRITE_TABLE || (!affine && doubleSize) || shape == 3 || mode >= 2)
+            continue;
+        out[n].x = sprite->x;
+        out[n].y = sprite->y;
+        out[n].w = sObjSize[shape][sizeIndex][0] << (affine && doubleSize);
+        out[n].h = sObjSize[shape][sizeIndex][1] << (affine && doubleSize);
+        out[n].priority = (attr2 >> 10) & 3;
+        if (out[n].x >= PORT_TABLE_WIDTH || out[n].y >= PORT_TABLE_HEIGHT || out[n].x + out[n].w <= 0
+            || out[n].y + out[n].h <= 0)
+            continue;
+        n++;
+    }
+    return n;
+}
+
+// The same for GL textures: bytes R, G, B, A in memory. Sprites (layer 3)
+// get alpha 85, 170 or 255 for priority 0-1, 2 or 3 (view3d.c draws each
+// group on its own surface); the backgrounds 255 where they have something.
+void PortTableLayerRgba(int layer, uint32_t *out)
+{
+    static const u8 spriteAlpha[4] = {85, 85, 170, 255};
+    struct BlendRegs regs;
+    int i;
+    const struct Pixel *p = layer < 3 ? &sBoard[layer][0][0] : &sTableSprites[0][0];
+
+    // Semi-transparent sprite pixels the blend makes (nearly) invisible are
+    // left out: the game hides parts of sprites that way (the picture
+    // screen's roulette shows only its middle). Others count as solid.
+    ReadBlendRegs(&regs);
+    for (i = 0; i < PORT_TABLE_HEIGHT * PORT_TABLE_WIDTH; i++, p++)
+    {
+        u32 c = p->color, r, g, b;
+        if (!p->opaque || (layer == 3 && p->semiTransparent && regs.eva < 8))
+        {
+            out[i] = 0;
+            continue;
+        }
+        r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+        r = (r << 3) | (r >> 2);
+        g = (g << 3) | (g >> 2);
+        b = (b << 3) | (b >> 2);
+        out[i] = ((u32)(layer < 3 ? 255 : spriteAlpha[p->priority & 3]) << 24) | (b << 16) | (g << 8) | r;
+    }
+}
+
+
+const u8 *PortOverlayMask(void)
+{
+    return &sOverlay[0][0];
+}
+
+// The fade the board is drawn with this frame (brightness up/down to
+// white/black): 0-16, negative darkens.
+int PortTableFade(void)
+{
+    struct BlendRegs regs;
+
+    ReadBlendRegs(&regs);
+    if (!(regs.bldcnt & (1 << 3)))  // BG3 isn't a first target
+        return 0;
+    return regs.effect == 2 ? regs.evy : regs.effect == 3 ? -regs.evy : 0;
 }
 
 // The last table frame (see PortLastTable).
@@ -1476,6 +1556,7 @@ static void DrawHud(void)
                     px[bg] = (sHudRegs[line].dispcnt & (DISPCNT_BG0_ON << bg)) ? &sBoard[bg - 1][ty][tx] : &sClear;
                 px[LAYER_OBJ] = (sHudRegs[line].dispcnt & DISPCNT_OBJ_ON) ? &sTableSprites[ty][tx] : &sClear;
                 sCanvas[(PORT_TABLE_Y + ty) * width + PORT_TABLE_X + tx] = Composite(px, &sHudRegs[line]);
+                sOverlay[ty][tx] = 1;
             }
             continue;
         }
@@ -1495,6 +1576,7 @@ static void DrawHud(void)
                 px[bg] = (sHudRegs[line].dispcnt & (DISPCNT_BG0_ON << bg)) ? &sBoard[bg - 1][by][bx] : &sClear;
             px[LAYER_OBJ] = (sHudRegs[line].dispcnt & DISPCNT_OBJ_ON) ? &sTableSprites[by][bx] : &sClear;
             sCanvas[(PORT_TABLE_Y + by) * width + PORT_TABLE_X + bx] = Composite(px, &sHudRegs[line]);
+            sOverlay[by][bx] = 1;
         }
     }
 }
@@ -1538,7 +1620,11 @@ static void DrawPausePanel(void)
         {
             int cx = PORT_TABLE_X + x;
             if ((sPauseLines[line][x] >> 24) && cx >= 0 && cx < width)
+            {
                 sCanvas[cy * width + cx] = sPauseLines[line][x];
+                if (cy - PORT_TABLE_Y < PORT_TABLE_HEIGHT && cy >= PORT_TABLE_Y)
+                    sOverlay[cy - PORT_TABLE_Y][x] = 1;
+            }
         }
     }
 }
@@ -1662,6 +1748,8 @@ void PortRenderScanline(int line)
         for (bg = 1; bg < 4; bg++)
             px[bg] = onBoard && (regs.dispcnt & (DISPCNT_BG0_ON << bg)) ? &sBoard[bg - 1][by][bx] : &sClear;
         out[cx] = Composite(px, &regs);
+        if (onBoard && (layers[0][x].opaque || layers[1][x].opaque))
+            sOverlay[by][bx] = 1;
     }
     if (line == PORT_SCREEN_HEIGHT - 1)
         DrawHud();

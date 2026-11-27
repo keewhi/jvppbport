@@ -409,6 +409,17 @@ static void InitWindow(void)
         fprintf(stderr, "JVPPBPort: SDL_Init failed: %s\n", SDL_GetError());
         exit(1);
     }
+    if (PortViewMode() == PORT_VIEW_3D && !hidden)
+    {
+        // The 3D view (view3d.c) draws with SDL's GL renderer, which needs
+        // a depth buffer. (Any other renderer: the flat window view.)
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
+#ifdef _WIN32
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+#else
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
+#endif
+    }
 #ifdef __ANDROID__
     sWindow = SDL_CreateWindow(PORT_NAME, 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN);
     sRenderer = SDL_CreateRenderer(sWindow, -1, SDL_RENDERER_ACCELERATED);
@@ -765,6 +776,42 @@ static int WallpaperShown(void)
 #endif
 }
 
+// The 3D view (view3d.c): the table in 3D in the picture's place, and the
+// GBA screen's own parts (score row, banners, pause) flat on top. `canvas`
+// is the window onto the table (width x height, see view.c). FALSE: no 3D
+// here (no GL renderer).
+static int Present3d(const uint32_t *canvas, int width, int height)
+{
+    static uint32_t pixels[PORT_TABLE_HEIGHT * PORT_TABLE_WIDTH];
+    const u8 *mask = PortOverlayMask() + PortFollowTop() * PORT_TABLE_WIDTH;
+    int outW, outH, dx, dy, i;
+    float x, y, scale;
+
+    if (!PortView3dInit(sRenderer))
+        return FALSE;
+    if (SDL_GetRendererOutputSize(sRenderer, &outW, &outH) != 0 || outW <= 0 || outH <= 0)
+        return FALSE;
+    PortFollowSetAspect(outW, outH);
+    PictureRect(outW, outH, width, height, &x, &y, &scale);
+    PortTableWobble(&dx, &dy);
+    for (i = 0; i < width * height; i++)
+        pixels[i] = mask[i] ? canvas[i] | 0xFF000000 : 0;
+    // All of this frame is drawn with GL (view3d.c); SDL only shows it.
+    SDL_RenderFlush(sRenderer);
+    PortView3dDraw(outW, outH, x, y, width * scale, height * scale, dx, dy, pixels, width, height);
+    sPicW = width;
+    sPicH = height;
+    if (FrameListed(sShots, sFrameCount + 1))
+    {
+        char name[32], path[1100];
+
+        snprintf(name, sizeof(name), "win_%u.bmp", sFrameCount + 1);
+        PortLcdSaveWindow(sRenderer, PortDataPath(path, sizeof(path), name));
+    }
+    SDL_RenderPresent(sRenderer);
+    return TRUE;
+}
+
 // Shows a finished canvas (width x height) in the window.
 void PortPresent(const uint32_t *canvas, int width, int height)
 {
@@ -778,6 +825,12 @@ void PortPresent(const uint32_t *canvas, int width, int height)
     if (sHeadless)
         return;
     gPortWindowBarColor = !PortTouchEnabled() && PortWindowBarsFromEdge() ? canvas[height / 2 * width] : 0xFF000000;
+    if (PortFollowActive() && PortViewMode() == PORT_VIEW_3D && !PortTouchEnabled() && !PortTate())
+    {
+        if (Present3d(canvas, width, height))
+            return;
+        PortViewNo3d();
+    }
     canvas = PortLcdProcess(canvas, width, height);
     PortTableWobble(&dx, &dy);
     if (PortTouchEnabled())
